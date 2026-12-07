@@ -109,14 +109,14 @@ void transformRecursion(const std::complex<T>* in, std::complex<T>* out,
         C y1{in[(offset + stride) & mask]};
         C y2{in[(offset + 2 * stride) & mask]};
         C y3{in[(offset + 3 * stride) & mask]};
-        // Calculate: data[i] += y1 + y2 + y3;
-        out[0] = y0 + y1 + y2 + y3;
-        // Calculate: data[i+N/4] = data[i] - j*y1 -y2 + j*y3;
-        out[1] = y0 + rot90<C, F>(y1) - y2 - rot90<C, F>(y3);
-        // Calculate: data[i+N/2] = data[i] - y1 + y2 - y3;
-        out[2] = y0 - y1 + y2 - y3;
-        // Calculate: data[i+3*N/4] = data[i] + j*y1 - y2 - j*y3;
-        out[3] = y0 - rot90<C, F>(y1) - y2 + rot90<C, F>(y3);
+        const C a0 = y0 + y2;
+        const C a1 = y0 - y2;
+        const C b0 = y1 + y3;
+        const C b1 = rot90<C, F>(y1 - y3);
+        out[0] = a0 + b0;
+        out[1] = a1 + b1;
+        out[2] = a0 - b0;
+        out[3] = a1 - b1;
         break;
     }
     case 8: {
@@ -128,54 +128,35 @@ void transformRecursion(const std::complex<T>* in, std::complex<T>* out,
         C y5{in[(offset + 5 * stride) & mask]};
         C y6{in[(offset + 6 * stride) & mask]};
         C y7{in[(offset + 7 * stride) & mask]};
-        // Calculate: data[i] += y1 + y2 + y3;
-        out[0] = y0 + y1 + y2 + y3 + y4 + y5 + y6 + y7;
+        const C s0 = y0 + y4;
+        const C d0 = y0 - y4;
+        const C s1 = y1 + y5;
+        const C d1 = y1 - y5;
+        const C s2 = y2 + y6;
+        const C d2 = y2 - y6;
+        const C s3 = y3 + y7;
+        const C d3 = y3 - y7;
 
-        // data[i+1] = y0 + w*y1 + w^2*y2 + w^3*y3 + w^4*y4 + w^5*y5 + w^6*y6 +
-        // w^7*y7;
-        out[1] = y0 + rot45<T, C, F>(y1) + rot90<C, F>(y2) +
-                 rot135<T, C, F>(y3) - y4 - rot45<T, C, F>(y5) -
-                 rot90<C, F>(y6) - rot135<T, C, F>(y7);
+        const C e0 = s0 + s2;
+        const C e1 = s0 - s2;
+        const C e2 = s1 + s3;
+        const C e3 = rot90<C, F>(s1 - s3);
+        out[0] = e0 + e2;
+        out[4] = e0 - e2;
+        out[2] = e1 + e3;
+        out[6] = e1 - e3;
 
-        // data[i+2] = y0 + w^2*y1 + w^4*y2 + w^6*y3 + y4 + w^2*y5 + w^4*y6 +
-        // w^6*y7;
-        out[2] = y0 + rot90<C, F>(y1) - y2 - rot90<C, F>(y3) + y4 +
-                 rot90<C, F>(y5) - y6 - rot90<C, F>(y7);
-
-        // data[i+3] = y0 + w^3*y1 + w^6*y2 + w^9*y3 + w^12*y4 + w^15*y5 +
-        // w^18*y6
-        // + w^21*y7; data[i+3] = y0 + w^3*y1 + w^6*y2 + w^1*y3 + w^4*y4 +
-        // w^7*y5
-        // + w^2*y6 + w^5*y7;
-        out[3] = y0 + rot135<T, C, F>(y1) - rot90<C, F>(y2) +
-                 rot45<T, C, F>(y3) - y4 - rot135<T, C, F>(y5) +
-                 rot90<C, F>(y6) - rot45<T, C, F>(y7);
-
-        // data[i+4] = y0 + w^4*y1 + w^8*y2 + w^12*y3 + w^16*y4 + w^20*y5 +
-        // w^24*y6 + w^28*y7; data[i+4] = y0 + w^4*y1 + y2 + w^4*y3 + y4 +
-        // w^4*y5
-        // + y6 + w^4*y7;
-        out[4] = y0 - y1 + y2 - y3 + y4 - y5 + y6 - y7;
-
-        // data[i+5] = y0 + w^5*y1 + w^10*y2 + w^15*y3 + w^20*y4 + w^25*y5 +
-        // w^30*y6 + w^35*y7; data[i+5] = y0 + w^5*y1 + w^2*y2 + w^7*y3 + w^4*y4
-        // + w^1*y5 + w^6*y6 + w^3*y7;
-        out[5] = y0 - rot45<T, C, F>(y1) + rot90<C, F>(y2) -
-                 rot135<T, C, F>(y3) - y4 + rot45<T, C, F>(y5) -
-                 rot90<C, F>(y6) + rot135<T, C, F>(y7);
-
-        // data[i+6] = y0 + w^6*y1 + w^12*y2 + w^18*y3 + w^24*y4 + w^30*y5 +
-        // w^36*y6 + w^42*y7; data[i+6] = y0 + w^6*y1 + w^4*y2 + w^2*y3 + y4 +
-        // w^6*y5 + w^4*y6 + w^2*y7;
-        out[6] = y0 - rot90<C, F>(y1) - y2 + rot90<C, F>(y3) + y4 -
-                 rot90<C, F>(y5) - y6 + rot90<C, F>(y7);
-
-        // data[i+7] = y0 + w^7*y1 + w^14*y2 + w^21*y3 + w^28*y4 + w^35*y5 +
-        // w^42*y6 + w^49*y7; data[i+7] = y0 + w^7*y1 + w^6*y2 + w^5*y3 + w^4*y4
-        // + w^3*y5 + w^2*y6 + w^1*y7;
-        out[7] = y0 - rot135<T, C, F>(y1) - rot90<C, F>(y2) -
-                 rot45<T, C, F>(y3) - y4 + rot135<T, C, F>(y5) +
-                 rot90<C, F>(y6) + rot45<T, C, F>(y7);
+        const C t1 = rot45<T, C, F>(d1);
+        const C t2 = rot90<C, F>(d2);
+        const C t3 = rot135<T, C, F>(d3);
+        const C o0 = d0 + t2;
+        const C o1 = d0 - t2;
+        const C o2 = t1 + t3;
+        const C o3 = rot90<C, F>(t1 - t3);
+        out[1] = o0 + o2;
+        out[5] = o0 - o2;
+        out[3] = o1 + o3;
+        out[7] = o1 - o3;
         break;
     }
     default: {
