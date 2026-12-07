@@ -46,9 +46,8 @@ namespace splitradixfft {
  */
 namespace internal {
 
-// removed constexpr, unsupported in clang
 template <typename T>
-static T invSqrt2{T(1.0 / std::sqrt((T)2))};
+constexpr T invSqrt2 = static_cast<T>(0.707106781186547524400844362104849039);
 
 template <typename T>
 inline std::complex<T> cmul(std::complex<T> a, std::complex<T> b) noexcept
@@ -73,19 +72,19 @@ inline C rot90(C input)
 template <typename T, typename C, bool F>
 inline C rot45(C input)
 {
-    return F ? (C(input.real() - input.imag(), input.real() + input.imag())) *
-                   invSqrt2<T>
-             : (C(input.real() + input.imag(), -input.real() + input.imag())) *
-                   invSqrt2<T>;
+    return F ? C((input.real() - input.imag()) * invSqrt2<T>,
+                 (input.real() + input.imag()) * invSqrt2<T>)
+             : C((input.real() + input.imag()) * invSqrt2<T>,
+                 (-input.real() + input.imag()) * invSqrt2<T>);
 }
 
 template <typename T, typename C, bool F>
 inline C rot135(C input)
 {
-    return F ? (C(-input.real() - input.imag(), input.real() - input.imag())) *
-                   invSqrt2<T>
-             : (C(-input.real() + input.imag(), -input.real() - input.imag())) *
-                   invSqrt2<T>;
+    return F ? C((-input.real() - input.imag()) * invSqrt2<T>,
+                 (input.real() - input.imag()) * invSqrt2<T>)
+             : C((-input.real() + input.imag()) * invSqrt2<T>,
+                 (-input.real() - input.imag()) * invSqrt2<T>);
 }
 
 template <typename T>
