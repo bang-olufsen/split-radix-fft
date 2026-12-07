@@ -291,37 +291,35 @@ void rfftForward(std::complex<T>* in, std::complex<T>* out,
     // imaginary values of the input array) simultaneously.
     cfftForward<T>(in, out, twiddleFactors, nfft / 2);
 
-    // Unscramble the intermediate spectrum into the symmetric half-spectrum
-    // Tmp variables
-    C xEven, xOdd, xEvenInv, xOddInv;
-    C j{0, 1};
-    // Handle the i=0 and Nyquist case seperately
-    out[0] = std::conj(out[0]) + j * std::conj(out[0]);
-    out[nfft / 2].real(out[0].imag());
-    out[nfft / 2].imag(0);
-    out[0].imag(0);
+    const std::size_t halfN = nfft / 2;
+    const std::size_t quarterN = nfft / 4;
+    const C dc = out[0];
+    out[0] = C(dc.real() + dc.imag(), T(0));
+    out[halfN] = C(dc.real() - dc.imag(), T(0));
 
-    for (unsigned int idx = 1; idx < nfft / 4; ++idx) {
-        xEven = T(0.5) * (out[idx] + std::conj(out[nfft / 2 - idx]));
-        xOdd = -T(0.5) * j * (out[idx] - std::conj(out[nfft / 2 - idx]));
-        xEvenInv = T(0.5) * (out[nfft / 2 - idx] + std::conj(out[idx]));
-        xOddInv = -T(0.5) * j * (out[nfft / 2 - idx] - std::conj(out[idx]));
-        // Even / Odd entry lookup of the twiddle factors. This is done to reuse
-        // the twiddle factors for the cfft of size nfft/2.
-        if (idx % 2 == 0) {
-            out[idx] = xEven + xOdd * twiddleFactors[idx / 2];
-            out[nfft / 2 - idx] =
-                xEvenInv + xOddInv * twiddleFactors[nfft / 4 - (idx / 2)];
-        } else {
-            out[idx] = xEven + xOdd * twiddleFactors[nfft / 2 + idx / 2];
-            out[nfft / 2 - idx] =
-                xEvenInv +
-                xOddInv * twiddleFactors[nfft / 2 + nfft / 4 - 1 - (idx / 2)];
-        }
+    auto unscramblePair = [&](std::size_t idx, C w) {
+        const C a = out[idx];
+        const C b = out[halfN - idx];
+        const C xEven(T(0.5) * (a.real() + b.real()),
+                      T(0.5) * (a.imag() - b.imag()));
+        const C xOdd(T(0.5) * (a.imag() + b.imag()),
+                     -T(0.5) * (a.real() - b.real()));
+        const C t = cmul(xOdd, w);
+        out[idx] = xEven + t;
+        out[halfN - idx] = std::conj(xEven - t);
+    };
+
+    std::size_t idx = 1;
+    std::size_t oddTwIdx = halfN;
+    std::size_t evenTwIdx = 1;
+    for (; idx + 1 < quarterN; idx += 2, ++oddTwIdx, ++evenTwIdx) {
+        unscramblePair(idx, twiddleFactors[oddTwIdx]);
+        unscramblePair(idx + 1, twiddleFactors[evenTwIdx]);
     }
-    xEven = T(0.5) * (out[nfft / 4] + std::conj(out[nfft / 4]));
-    xOdd = -T(0.5) * j * (out[nfft / 4] - std::conj(out[nfft / 4]));
-    out[nfft / 4] = xEven + xOdd * twiddleFactors[nfft / 8];
+    if (idx < quarterN) {
+        unscramblePair(idx, twiddleFactors[oddTwIdx]);
+    }
+    out[quarterN] = std::conj(out[quarterN]);
 }
 
 template <typename T>
@@ -342,39 +340,35 @@ void rfftInverse(const std::complex<T>* in, std::complex<T>* scratch,
 {
     // Note that this function will overwrite the input!
     using C = std::complex<T>;
-    // Tmp variables
-    C xEven, xOdd, xEvenInv, xOddInv;
-    C j{0, 1};
+    const std::size_t halfN = nfft / 2;
+    const std::size_t quarterN = nfft / 4;
+    const T dc = in[0].real();
+    const T nyq = in[halfN].real();
+    scratch[0] = C(T(0.5) * (dc + nyq), T(0.5) * (dc - nyq));
 
-    scratch[0].imag(in[nfft / 2].real());
-    // Handle i = 0 seperately because the Nyquist sample is
-    // stored as spectrum[0].imag().
-    xEven.real(T(0.5) * (in[0].real() + scratch[0].imag()));
-    xEven.imag(0);
-    xOdd.real(T(0.5) * (in[0].real() - scratch[0].imag()));
-    xOdd.imag(0);
-    scratch[0] = xEven + j * xOdd;
-    for (std::size_t idx = 1; idx < nfft / 4; ++idx) {
-        xEven = T(0.5) * (in[idx] + std::conj(in[nfft / 2 - idx]));
-        xOdd = T(0.5) * j * (in[idx] - std::conj(in[nfft / 2 - idx]));
-        xEvenInv = T(0.5) * (in[nfft / 2 - idx] + std::conj(in[idx]));
-        xOddInv = T(0.5) * j * (in[nfft / 2 - idx] - std::conj(in[idx]));
-        // Even / Odd entry lookup of the twiddle factors. This is done to reuse
-        // the twiddle factors for the cfft of size nfft/2.
-        if (idx % 2 == 0) {
-            scratch[idx] = xEven + xOdd * twiddleFactors[idx / 2];
-            scratch[nfft / 2 - idx] =
-                xEvenInv + xOddInv * twiddleFactors[nfft / 4 - (idx / 2)];
-        } else {
-            scratch[idx] = xEven + xOdd * twiddleFactors[nfft / 2 + idx / 2];
-            scratch[nfft / 2 - idx] =
-                xEvenInv +
-                xOddInv * twiddleFactors[nfft / 2 + nfft / 4 - 1 - (idx / 2)];
-        }
+    auto packPair = [&](std::size_t idx, C w) {
+        const C a = in[idx];
+        const C b = in[halfN - idx];
+        const C xEven(T(0.5) * (a.real() + b.real()),
+                      T(0.5) * (a.imag() - b.imag()));
+        const C xOdd(-T(0.5) * (a.imag() + b.imag()),
+                     T(0.5) * (a.real() - b.real()));
+        const C t = cmul(xOdd, w);
+        scratch[idx] = xEven + t;
+        scratch[halfN - idx] = std::conj(xEven - t);
+    };
+
+    std::size_t idx = 1;
+    std::size_t oddTwIdx = halfN;
+    std::size_t evenTwIdx = 1;
+    for (; idx + 1 < quarterN; idx += 2, ++oddTwIdx, ++evenTwIdx) {
+        packPair(idx, twiddleFactors[oddTwIdx]);
+        packPair(idx + 1, twiddleFactors[evenTwIdx]);
     }
-    xEven = T(0.5) * (in[nfft / 4] + std::conj(in[nfft / 4]));
-    xOdd = T(0.5) * j * (in[nfft / 4] - std::conj(in[nfft / 4]));
-    scratch[nfft / 4] = xEven + xOdd * twiddleFactors[nfft / 8];
+    if (idx < quarterN) {
+        packPair(idx, twiddleFactors[oddTwIdx]);
+    }
+    scratch[quarterN] = std::conj(in[quarterN]);
 
     // Perform a complex valued FFT of the half-length complex sequence
     cfftInverse(scratch, out, twiddleFactors, nfft / 2);
