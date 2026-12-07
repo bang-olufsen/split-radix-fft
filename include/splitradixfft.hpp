@@ -32,6 +32,7 @@
 
 #pragma once
 #include <complex>
+#include <cstring>
 
 namespace splitradixfft {
 /*
@@ -264,22 +265,14 @@ template <typename T>
 void interleaveSequence(const T* in, std::complex<T>* out,
                         const std::size_t nfft)
 {
-    // Interleave the real input sequence with even samples as the real values
-    // and odd samples as the imaginary values of the complex output array.
-    for (std::size_t idx = 0; idx < nfft / 2; idx++) {
-        out[idx].real(in[idx * 2]);
-        out[idx].imag(in[idx * 2 + 1]);
-    }
+    std::memcpy(out, in, nfft * sizeof(T));
 }
 
 template <typename T>
 void deinterleaveSequence(const std::complex<T>* in, T* out,
                           const std::size_t nfft)
 {
-    for (std::size_t idx = 0; idx < nfft / 2; idx++) {
-        out[2 * idx] = in[idx].real();
-        out[2 * idx + 1] = in[idx].imag();
-    }
+    std::memcpy(out, in, nfft * sizeof(T));
 }
 
 template <typename T>
@@ -333,7 +326,7 @@ void rfftForward(const T* inputRealSequence,
                    twiddleFactors, nfft);
 }
 
-template <typename T>
+template <typename T, bool ScaleByTwo = false>
 void rfftInverse(const std::complex<T>* in, std::complex<T>* scratch,
                  std::complex<T>* out, const std::complex<T>* twiddleFactors,
                  std::size_t nfft)
@@ -342,17 +335,18 @@ void rfftInverse(const std::complex<T>* in, std::complex<T>* scratch,
     using C = std::complex<T>;
     const std::size_t halfN = nfft / 2;
     const std::size_t quarterN = nfft / 4;
+    const T scale = ScaleByTwo ? T(1) : T(0.5);
     const T dc = in[0].real();
     const T nyq = in[halfN].real();
-    scratch[0] = C(T(0.5) * (dc + nyq), T(0.5) * (dc - nyq));
+    scratch[0] = C(scale * (dc + nyq), scale * (dc - nyq));
 
     auto packPair = [&](std::size_t idx, C w) {
         const C a = in[idx];
         const C b = in[halfN - idx];
-        const C xEven(T(0.5) * (a.real() + b.real()),
-                      T(0.5) * (a.imag() - b.imag()));
-        const C xOdd(-T(0.5) * (a.imag() + b.imag()),
-                     T(0.5) * (a.real() - b.real()));
+        const C xEven(scale * (a.real() + b.real()),
+                      scale * (a.imag() - b.imag()));
+        const C xOdd(-scale * (a.imag() + b.imag()),
+                     scale * (a.real() - b.real()));
         const C t = cmul(xOdd, w);
         scratch[idx] = xEven + t;
         scratch[halfN - idx] = std::conj(xEven - t);
@@ -368,7 +362,9 @@ void rfftInverse(const std::complex<T>* in, std::complex<T>* scratch,
     if (idx < quarterN) {
         packPair(idx, twiddleFactors[oddTwIdx]);
     }
-    scratch[quarterN] = std::conj(in[quarterN]);
+    const C qVal = in[quarterN];
+    scratch[quarterN] = ScaleByTwo ? C(T(2) * qVal.real(), -T(2) * qVal.imag())
+                                   : std::conj(qVal);
 
     // Perform a complex valued FFT of the half-length complex sequence
     cfftInverse(scratch, out, twiddleFactors, nfft / 2);
@@ -382,13 +378,10 @@ void rfftInverse(const std::complex<T>* inputHalfSpectrum,
                  const std::size_t nfft)
 {
     // Note that the inputHalfSpectrum will be overwritten!
-    rfftInverse<T>(inputHalfSpectrum, complexInterleavedScratchInput,
-                   complexInterleavedScratchOutput, twiddleFactors, nfft);
+    rfftInverse<T, true>(inputHalfSpectrum, complexInterleavedScratchInput,
+                         complexInterleavedScratchOutput, twiddleFactors, nfft);
     deinterleaveSequence<T>(complexInterleavedScratchOutput, outputRealSequence,
                             nfft);
-    for (size_t idx = 0; idx < nfft; idx++) {
-        outputRealSequence[idx] *= (T)(2);
-    }
 }
 } // namespace internal
 
