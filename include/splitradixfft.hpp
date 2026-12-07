@@ -49,6 +49,20 @@ namespace internal {
 template <typename T>
 static T invSqrt2{T(1.0 / std::sqrt((T)2))};
 
+template <typename T>
+inline std::complex<T> cmul(std::complex<T> a, std::complex<T> b) noexcept
+{
+    return {a.real() * b.real() - a.imag() * b.imag(),
+            a.real() * b.imag() + a.imag() * b.real()};
+}
+
+template <typename T>
+inline std::complex<T> cmulConj(std::complex<T> a, std::complex<T> b) noexcept
+{
+    return {a.real() * b.real() + a.imag() * b.imag(),
+            a.imag() * b.real() - a.real() * b.imag()};
+}
+
 template <typename C, bool F>
 inline C rot90(C input)
 {
@@ -87,9 +101,11 @@ void populateCfftTwiddles(std::complex<T>* twiddleFactors, std::size_t nfft,
 }
 
 template <typename T, bool F>
-void transformRecursion(const std::complex<T>* in, std::complex<T>* out,
-                        const std::complex<T>* twiddle, std::size_t offset,
-                        std::size_t stride, std::size_t N, std::size_t mask)
+void transformRecursion(const std::complex<T>* __restrict in,
+                        std::complex<T>* __restrict out,
+                        const std::complex<T>* __restrict twiddle,
+                        std::size_t offset, std::size_t stride, std::size_t N,
+                        std::size_t mask)
 {
     using C = std::complex<T>;
     switch (N) {
@@ -166,24 +182,38 @@ void transformRecursion(const std::complex<T>* in, std::complex<T>* out,
                                  4 * stride, N / 4, mask);
         transformRecursion<T, F>(in, out + 3 * N / 4, twiddle, offset - stride,
                                  4 * stride, N / 4, mask);
-        C u1, u3, z1, z3;
-        for (std::size_t i = 0; i < N / 4; i++) {
-            u1 = out[i];
-            u3 = out[i + N / 4];
-            z1 = out[i + N / 2] * twiddle[i * stride];
-            z3 = out[i + 3 * N / 4] * std::conj(twiddle[i * stride]);
+        const std::size_t q = N / 4;
+        C* __restrict p0 = out;
+        C* __restrict p1 = out + q;
+        C* __restrict p2 = out + 2 * q;
+        C* __restrict p3 = out + 3 * q;
 
-            // Calculate: data[i*S*2] = u1 + z1 + z3
-            out[i] = u1 + z1 + z3;
+        // i == 0: twiddle[0] == (1, 0)
+        {
+            const C u1 = p0[0];
+            const C u3 = p1[0];
+            const C z1 = p2[0];
+            const C z3 = p3[0];
+            const C tSum = z1 + z3;
+            const C tDiff = rot90<C, F>(z1 - z3);
+            p0[0] = u1 + tSum;
+            p2[0] = u1 - tSum;
+            p1[0] = u3 + tDiff;
+            p3[0] = u3 - tDiff;
+        }
 
-            // Calculate: data[i*S*2 + N/2] = u1 - z1 - z3
-            out[i + N / 2] = u1 - z1 - z3;
-
-            // Calculate: data[i*S*2 + N/4] = u3 -j*(z1 - z3)
-            out[i + N / 4] = u3 + rot90<C, F>(z1 - z3);
-
-            // Calculate: data[i*S*2 + 3*N/4] = u3 + j*(z1 - z3)
-            out[i + 3 * N / 4] = u3 - rot90<C, F>(z1 - z3);
+        for (std::size_t i = 1; i < q; i++) {
+            const C u1 = p0[i];
+            const C u3 = p1[i];
+            const C w = twiddle[i * stride];
+            const C z1 = cmul(p2[i], w);
+            const C z3 = cmulConj(p3[i], w);
+            const C tSum = z1 + z3;
+            const C tDiff = rot90<C, F>(z1 - z3);
+            p0[i] = u1 + tSum;
+            p2[i] = u1 - tSum;
+            p1[i] = u3 + tDiff;
+            p3[i] = u3 - tDiff;
         }
     }
     }
