@@ -15,3 +15,9 @@ if(BUILD_TESTS_SPLIT_RADIX_FFT)
     add_subdirectory(tests)
 endif()
 
+option(BUILD_BENCHMARKS_SPLIT_RADIX_FFT "Build the benchmarks for SplitRadixFFT" OFF)
+if(BUILD_BENCHMARKS_SPLIT_RADIX_FFT)
+    add_executable(splitradix_bench benchmarks/bench.cpp)
+    target_link_libraries(splitradix_bench PRIVATE SplitRadixFft::SplitRadixFft)
+endif()
+
