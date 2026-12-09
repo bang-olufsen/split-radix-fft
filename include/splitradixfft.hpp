@@ -90,7 +90,7 @@ struct alignas(16) Vec {
     T im[W];
 };
 
-inline unsigned log2Pow2(std::size_t n) noexcept
+constexpr unsigned log2Pow2(std::size_t n) noexcept
 {
     unsigned e = 0;
     while (n > 1) {
@@ -105,7 +105,7 @@ struct RadixPlan {
     int radices[8] = {};
 };
 
-inline RadixPlan makeRadixPlan(std::size_t n) noexcept
+constexpr RadixPlan makeRadixPlan(std::size_t n) noexcept
 {
     RadixPlan plan;
     unsigned e = log2Pow2(n);
@@ -138,8 +138,8 @@ inline void chooseFourStepFactors(std::size_t n, std::size_t& R,
     C = std::size_t(1) << eC;
 }
 
-inline void buildDigitRevPerm(const RadixPlan& plan, std::size_t n,
-                              std::uint16_t* perm) noexcept
+constexpr void buildDigitRevPerm(const RadixPlan& plan, std::size_t n,
+                                 std::uint16_t* perm) noexcept
 {
     for (std::size_t i = 0; i < n; ++i) {
         std::size_t v = i;
@@ -154,7 +154,47 @@ inline void buildDigitRevPerm(const RadixPlan& plan, std::size_t n,
     }
 }
 
-inline std::size_t revUpperDigits(const RadixPlan& plan, std::size_t j) noexcept
+template <std::size_t N>
+struct DigitRevTable {
+    std::uint16_t perm[N]{};
+    constexpr DigitRevTable() noexcept
+    {
+        const RadixPlan plan = makeRadixPlan(N);
+        buildDigitRevPerm(plan, N, perm);
+    }
+};
+
+inline const std::uint16_t* getDigitRevPerm(std::size_t n) noexcept
+{
+    static constexpr DigitRevTable<16> kPerm16{};
+    static constexpr DigitRevTable<32> kPerm32{};
+    static constexpr DigitRevTable<64> kPerm64{};
+    static constexpr DigitRevTable<128> kPerm128{};
+    static constexpr DigitRevTable<256> kPerm256{};
+    static constexpr DigitRevTable<512> kPerm512{};
+    static constexpr DigitRevTable<1024> kPerm1024{};
+    switch (n) {
+    case 16:
+        return kPerm16.perm;
+    case 32:
+        return kPerm32.perm;
+    case 64:
+        return kPerm64.perm;
+    case 128:
+        return kPerm128.perm;
+    case 256:
+        return kPerm256.perm;
+    case 512:
+        return kPerm512.perm;
+    case 1024:
+        return kPerm1024.perm;
+    default:
+        return kPerm16.perm;
+    }
+}
+
+constexpr std::size_t revUpperDigits(const RadixPlan& plan,
+                                     std::size_t j) noexcept
 {
     std::size_t v = j;
     std::size_t out = 0;
@@ -165,6 +205,52 @@ inline std::size_t revUpperDigits(const RadixPlan& plan, std::size_t j) noexcept
         v >>= bits;
     }
     return out;
+}
+
+template <std::size_t N>
+struct RevUpperTable {
+    static constexpr RadixPlan kPlan = makeRadixPlan(N);
+    static constexpr std::size_t kBlocks =
+        N / static_cast<std::size_t>(kPlan.radices[0]);
+    std::uint16_t idx[kBlocks]{};
+    constexpr RevUpperTable() noexcept
+    {
+        for (std::size_t j = 0; j < kBlocks; ++j) {
+            idx[j] = static_cast<std::uint16_t>(revUpperDigits(kPlan, j));
+        }
+    }
+};
+
+inline const std::uint16_t* getRevUpperTable(std::size_t n) noexcept
+{
+    static constexpr RevUpperTable<16> kT16{};
+    static constexpr RevUpperTable<32> kT32{};
+    static constexpr RevUpperTable<64> kT64{};
+    static constexpr RevUpperTable<128> kT128{};
+    static constexpr RevUpperTable<256> kT256{};
+    static constexpr RevUpperTable<512> kT512{};
+    static constexpr RevUpperTable<1024> kT1024{};
+    static constexpr RevUpperTable<2048> kT2048{};
+    switch (n) {
+    case 16:
+        return kT16.idx;
+    case 32:
+        return kT32.idx;
+    case 64:
+        return kT64.idx;
+    case 128:
+        return kT128.idx;
+    case 256:
+        return kT256.idx;
+    case 512:
+        return kT512.idx;
+    case 1024:
+        return kT1024.idx;
+    case 2048:
+        return kT2048.idx;
+    default:
+        return nullptr;
+    }
 }
 
 // =============================================================================
@@ -252,6 +338,48 @@ std::size_t populateRadixPlanTwiddles(T* tw, std::size_t n,
     return offset;
 }
 
+template <typename T>
+void populateFourStepCfftTwiddles(T* tw, std::size_t nfft,
+                                  bool inverseTransform) noexcept
+{
+    const double sign = inverseTransform ? 1.0 : -1.0;
+    std::size_t R = 0;
+    std::size_t C = 0;
+    chooseFourStepFactors(nfft, R, C);
+
+    std::size_t off = populateRadixPlanTwiddles<T>(tw, R, inverseTransform);
+    off += populateRadixPlanTwiddles<T>(tw + off, C, inverseTransform);
+
+    const double twoPiOverN = sign * 2.0 * kPi / static_cast<double>(nfft);
+    constexpr std::size_t anchorStep = kAnchorStep<T>;
+
+    // Store per-column step W_N^c as flat SoA (stepRe[0..C-1], stepIm[0..C-1])
+    // so both aligned and +1-shifted Four-Step strips do contiguous SIMD loads.
+    T* stepRe = tw + off;
+    T* stepIm = stepRe + C;
+    for (std::size_t c = 0; c < C; ++c) {
+        const double ang = twoPiOverN * static_cast<double>(c);
+        stepRe[c] = static_cast<T>(std::cos(ang));
+        stepIm[c] = static_cast<T>(std::sin(ang));
+    }
+
+    // Store anchor rows k1 = anchorStep, 2*anchorStep, ... as flat SoA
+    T* anchorBuf = stepIm + C;
+    const std::size_t numAnchors =
+        (R > anchorStep) ? (R / anchorStep - 1) : 0;
+    for (std::size_t a = 0; a < numAnchors; ++a) {
+        const std::size_t k1 = (a + 1) * anchorStep;
+        T* aRe = anchorBuf + a * (2 * C);
+        T* aIm = aRe + C;
+        for (std::size_t c = 0; c < C; ++c) {
+            const std::size_t idx = (k1 * c) & (nfft - 1);
+            const double ang = twoPiOverN * static_cast<double>(idx);
+            aRe[c] = static_cast<T>(std::cos(ang));
+            aIm[c] = static_cast<T>(std::sin(ang));
+        }
+    }
+}
+
 // Populates opaque CFFT twiddles for size nfft into buffer of nfft complex<T>
 // (= 2 * nfft scalars of T).
 template <typename T>
@@ -271,41 +399,7 @@ void populateCfftTwiddles(std::complex<T>* twiddleFactors, std::size_t nfft,
     }
 
     if (nfft <= kFourStepMaxN) {
-        std::size_t R = 0;
-        std::size_t C = 0;
-        chooseFourStepFactors(nfft, R, C);
-
-        std::size_t off = populateRadixPlanTwiddles<T>(tw, R, inverseTransform);
-        off += populateRadixPlanTwiddles<T>(tw + off, C, inverseTransform);
-
-        const double twoPiOverN = sign * 2.0 * kPi / static_cast<double>(nfft);
-        constexpr std::size_t anchorStep = kAnchorStep<T>;
-
-        // Store per-column step W_N^c as flat SoA (stepRe[0..C-1], stepIm[0..C-1])
-        // so both aligned and +1-shifted Four-Step strips do contiguous SIMD loads.
-        T* stepRe = tw + off;
-        T* stepIm = stepRe + C;
-        for (std::size_t c = 0; c < C; ++c) {
-            const double ang = twoPiOverN * static_cast<double>(c);
-            stepRe[c] = static_cast<T>(std::cos(ang));
-            stepIm[c] = static_cast<T>(std::sin(ang));
-        }
-
-        // Store anchor rows k1 = anchorStep, 2*anchorStep, ... as flat SoA
-        T* anchorBuf = stepIm + C;
-        const std::size_t numAnchors =
-            (R > anchorStep) ? (R / anchorStep - 1) : 0;
-        for (std::size_t a = 0; a < numAnchors; ++a) {
-            const std::size_t k1 = (a + 1) * anchorStep;
-            T* aRe = anchorBuf + a * (2 * C);
-            T* aIm = aRe + C;
-            for (std::size_t c = 0; c < C; ++c) {
-                const std::size_t idx = (k1 * c) & (nfft - 1);
-                const double ang = twoPiOverN * static_cast<double>(idx);
-                aRe[c] = static_cast<T>(std::cos(ang));
-                aIm[c] = static_cast<T>(std::sin(ang));
-            }
-        }
+        populateFourStepCfftTwiddles<T>(tw, nfft, inverseTransform);
         return;
     }
 
@@ -318,9 +412,17 @@ void populateCfftTwiddles(std::complex<T>* twiddleFactors, std::size_t nfft,
     }
 }
 
-// Minimum inner CFFT size M = nfft/2 at which L2-blocked fused Four-Step is used.
+// Minimum inner CFFT size M = nfft/2 at which fused Four-Step RFFT is used.
+//   float : M <= 2048 (RFFT <= 4096) uses Stockham radix-8/4; M >= 4096 uses fused Four-Step.
+//   double: M <= 1024 (RFFT <= 2048) uses in-place L1 radix-8/4; M >= 2048 uses fused Four-Step.
 template <typename T>
-constexpr std::size_t kL2BlockedMinN = (sizeof(T) == 4) ? 32768 : 16384;
+constexpr std::size_t kL2BlockedMinN = (sizeof(T) == 4) ? 4096 : 2048;
+
+// Minimum inner CFFT size M = nfft/2 at which L2 strip blocking (via scratch)
+// is used inside Four-Step; below this (M <= 16384 float / 8192 double, <= 128 KiB),
+// arrays fit in L2 and direct stack-tile fused Four-Step avoids strip-copy overhead.
+template <typename T>
+constexpr std::size_t kL2StripMinN = (sizeof(T) == 4) ? 32768 : 16384;
 
 // Populates opaque RFFT twiddles for real FFT size nfft = 2 * M:
 //   [0 .. M-1]          : internal CFFT twiddle table for size M
@@ -339,16 +441,16 @@ void populateRfftTwiddles(std::complex<T>* twiddleFactors,
     const std::size_t halfN = nfft / 2;
     const std::size_t quarterN = nfft / 4;
 
-    populateCfftTwiddles<T>(twiddleFactors, halfN, inverseTransform);
-
-    if (quarterN == 0) {
-        return;
-    }
-
-    T* rfftTw = reinterpret_cast<T*>(twiddleFactors + halfN);
-    const double sign = inverseTransform ? 1.0 : -1.0;
-
     if (halfN >= kL2BlockedMinN<T> && halfN <= kFourStepMaxN) {
+        populateFourStepCfftTwiddles<T>(reinterpret_cast<T*>(twiddleFactors),
+                                        halfN, inverseTransform);
+
+        if (quarterN == 0) {
+            return;
+        }
+        T* rfftTw = reinterpret_cast<T*>(twiddleFactors + halfN);
+        const double sign = inverseTransform ? 1.0 : -1.0;
+
         std::size_t R = 0;
         std::size_t C = 0;
         chooseFourStepFactors(halfN, R, C);
@@ -375,6 +477,21 @@ void populateRfftTwiddles(std::complex<T>* twiddleFactors,
         }
         return;
     }
+
+    if (halfN < kL2BlockedMinN<T>) {
+        // RFFT small/medium path uses Stockham radix-8/4 (needs radix-plan twiddles)
+        populateRadixPlanTwiddles<T>(reinterpret_cast<T*>(twiddleFactors),
+                                     halfN, inverseTransform);
+    } else {
+        populateCfftTwiddles<T>(twiddleFactors, halfN, inverseTransform);
+    }
+
+    if (quarterN == 0) {
+        return;
+    }
+
+    T* rfftTw = reinterpret_cast<T*>(twiddleFactors + halfN);
+    const double sign = inverseTransform ? 1.0 : -1.0;
 
     T* twRe = rfftTw;
     T* twIm = rfftTw + quarterN;
@@ -570,46 +687,7 @@ inline void stageRadix4_1D(T* __restrict out, std::size_t n, std::size_t m,
     const std::size_t step = 4 * m;
     for (std::size_t base = 0; base < n; base += step) {
         T* p0 = out + 2 * base;
-        if constexpr (sizeof(T) == 4) {
-            radix4Block_1D<T, F>(p0, p0 + 2 * m, p0 + 4 * m, p0 + 6 * m, tw, m);
-        } else {
-            T* __restrict q0 = p0;
-            T* __restrict q1 = p0 + 2 * m;
-            T* __restrict q2 = p0 + 4 * m;
-            T* __restrict q3 = p0 + 6 * m;
-            const T* __restrict w1r = tw;
-            const T* __restrict w1i = tw + m;
-            const T* __restrict w2r = tw + 2 * m;
-            const T* __restrict w2i = tw + 3 * m;
-            const T* __restrict w3r = tw + 4 * m;
-            const T* __restrict w3i = tw + 5 * m;
-            for (std::size_t k = 0; k < m; ++k) {
-                const T y0r = q0[2 * k], y0i = q0[2 * k + 1];
-                const T x1r = q1[2 * k], x1i = q1[2 * k + 1];
-                const T y1r = x1r * w1r[k] - x1i * w1i[k];
-                const T y1i = x1r * w1i[k] + x1i * w1r[k];
-                const T x2r = q2[2 * k], x2i = q2[2 * k + 1];
-                const T y2r = x2r * w2r[k] - x2i * w2i[k];
-                const T y2i = x2r * w2i[k] + x2i * w2r[k];
-                const T x3r = q3[2 * k], x3i = q3[2 * k + 1];
-                const T y3r = x3r * w3r[k] - x3i * w3i[k];
-                const T y3i = x3r * w3i[k] + x3i * w3r[k];
-                const T a0r = y0r + y2r, a0i = y0i + y2i;
-                const T a1r = y0r - y2r, a1i = y0i - y2i;
-                const T b0r = y1r + y3r, b0i = y1i + y3i;
-                const T d1r = y1r - y3r, d1i = y1i - y3i;
-                const T b1r = F ? -d1i : d1i;
-                const T b1i = F ? d1r : -d1r;
-                q0[2 * k] = a0r + b0r;
-                q0[2 * k + 1] = a0i + b0i;
-                q1[2 * k] = a1r + b1r;
-                q1[2 * k + 1] = a1i + b1i;
-                q2[2 * k] = a0r - b0r;
-                q2[2 * k + 1] = a0i - b0i;
-                q3[2 * k] = a1r - b1r;
-                q3[2 * k + 1] = a1i - b1i;
-            }
-        }
+        radix4Block_1D<T, F>(p0, p0 + 2 * m, p0 + 4 * m, p0 + 6 * m, tw, m);
     }
 }
 
@@ -724,101 +802,8 @@ inline void stageRadix8_1D(T* __restrict out, std::size_t n, std::size_t m,
     const std::size_t step = 8 * m;
     for (std::size_t base = 0; base < n; base += step) {
         T* p0 = out + 2 * base;
-        if constexpr (sizeof(T) == 4) {
-            radix8Block_1D<T, F>(p0, p0 + 2 * m, p0 + 4 * m, p0 + 6 * m,
-                                 p0 + 8 * m, p0 + 10 * m, p0 + 12 * m,
-                                 p0 + 14 * m, tw, m);
-        } else {
-            constexpr T c = invSqrt2<T>;
-            T* __restrict q0 = p0;
-            T* __restrict q1 = p0 + 2 * m;
-            T* __restrict q2 = p0 + 4 * m;
-            T* __restrict q3 = p0 + 6 * m;
-            T* __restrict q4 = p0 + 8 * m;
-            T* __restrict q5 = p0 + 10 * m;
-            T* __restrict q6 = p0 + 12 * m;
-            T* __restrict q7 = p0 + 14 * m;
-            const T* __restrict w1r = tw;
-            const T* __restrict w1i = tw + m;
-            const T* __restrict w2r = tw + 2 * m;
-            const T* __restrict w2i = tw + 3 * m;
-            const T* __restrict w3r = tw + 4 * m;
-            const T* __restrict w3i = tw + 5 * m;
-            const T* __restrict w4r = tw + 6 * m;
-            const T* __restrict w4i = tw + 7 * m;
-            const T* __restrict w5r = tw + 8 * m;
-            const T* __restrict w5i = tw + 9 * m;
-            const T* __restrict w6r = tw + 10 * m;
-            const T* __restrict w6i = tw + 11 * m;
-            const T* __restrict w7r = tw + 12 * m;
-            const T* __restrict w7i = tw + 13 * m;
-
-            for (std::size_t k = 0; k < m; ++k) {
-                const T y0r = q0[2 * k], y0i = q0[2 * k + 1];
-                const T y1r = q1[2 * k] * w1r[k] - q1[2 * k + 1] * w1i[k];
-                const T y1i = q1[2 * k] * w1i[k] + q1[2 * k + 1] * w1r[k];
-                const T y2r = q2[2 * k] * w2r[k] - q2[2 * k + 1] * w2i[k];
-                const T y2i = q2[2 * k] * w2i[k] + q2[2 * k + 1] * w2r[k];
-                const T y3r = q3[2 * k] * w3r[k] - q3[2 * k + 1] * w3i[k];
-                const T y3i = q3[2 * k] * w3i[k] + q3[2 * k + 1] * w3r[k];
-                const T y4r = q4[2 * k] * w4r[k] - q4[2 * k + 1] * w4i[k];
-                const T y4i = q4[2 * k] * w4i[k] + q4[2 * k + 1] * w4r[k];
-                const T y5r = q5[2 * k] * w5r[k] - q5[2 * k + 1] * w5i[k];
-                const T y5i = q5[2 * k] * w5i[k] + q5[2 * k + 1] * w5r[k];
-                const T y6r = q6[2 * k] * w6r[k] - q6[2 * k + 1] * w6i[k];
-                const T y6i = q6[2 * k] * w6i[k] + q6[2 * k + 1] * w6r[k];
-                const T y7r = q7[2 * k] * w7r[k] - q7[2 * k + 1] * w7i[k];
-                const T y7i = q7[2 * k] * w7i[k] + q7[2 * k + 1] * w7r[k];
-
-                const T s0r = y0r + y4r, s0i = y0i + y4i;
-                const T d0r = y0r - y4r, d0i = y0i - y4i;
-                const T s1r = y1r + y5r, s1i = y1i + y5i;
-                const T d1r = y1r - y5r, d1i = y1i - y5i;
-                const T s2r = y2r + y6r, s2i = y2i + y6i;
-                const T d2r = y2r - y6r, d2i = y2i - y6i;
-                const T s3r = y3r + y7r, s3i = y3i + y7i;
-                const T d3r = y3r - y7r, d3i = y3i - y7i;
-
-                const T e0r = s0r + s2r, e0i = s0i + s2i;
-                const T e1r = s0r - s2r, e1i = s0i - s2i;
-                const T e2r = s1r + s3r, e2i = s1i + s3i;
-                const T esr = s1r - s3r, esi = s1i - s3i;
-                const T e3r = F ? -esi : esi;
-                const T e3i = F ? esr : -esr;
-
-                q0[2 * k] = e0r + e2r;
-                q0[2 * k + 1] = e0i + e2i;
-                q4[2 * k] = e0r - e2r;
-                q4[2 * k + 1] = e0i - e2i;
-                q2[2 * k] = e1r + e3r;
-                q2[2 * k + 1] = e1i + e3i;
-                q6[2 * k] = e1r - e3r;
-                q6[2 * k + 1] = e1i - e3i;
-
-                const T t1r = F ? (d1r - d1i) * c : (d1r + d1i) * c;
-                const T t1i = F ? (d1r + d1i) * c : (-d1r + d1i) * c;
-                const T t2r = F ? -d2i : d2i;
-                const T t2i = F ? d2r : -d2r;
-                const T t3r = F ? (-d3r - d3i) * c : (-d3r + d3i) * c;
-                const T t3i = F ? (d3r - d3i) * c : (-d3r - d3i) * c;
-
-                const T o0r = d0r + t2r, o0i = d0i + t2i;
-                const T o1r = d0r - t2r, o1i = d0i - t2i;
-                const T o2r = t1r + t3r, o2i = t1i + t3i;
-                const T osr = t1r - t3r, osi = t1i - t3i;
-                const T o3r = F ? -osi : osi;
-                const T o3i = F ? osr : -osr;
-
-                q1[2 * k] = o0r + o2r;
-                q1[2 * k + 1] = o0i + o2i;
-                q5[2 * k] = o0r - o2r;
-                q5[2 * k + 1] = o0i - o2i;
-                q3[2 * k] = o1r + o3r;
-                q3[2 * k + 1] = o1i + o3i;
-                q7[2 * k] = o1r - o3r;
-                q7[2 * k + 1] = o1i - o3i;
-            }
-        }
+        radix8Block_1D<T, F>(p0, p0 + 2 * m, p0 + 4 * m, p0 + 6 * m, p0 + 8 * m,
+                             p0 + 10 * m, p0 + 12 * m, p0 + 14 * m, tw, m);
     }
 }
 
@@ -829,12 +814,15 @@ void cfftL1Iterative(const T* __restrict in, T* __restrict out,
     const RadixPlan plan = makeRadixPlan(n);
     const std::size_t r0 = static_cast<std::size_t>(plan.radices[0]);
     const std::size_t numBlocks = n / r0;
+    const std::uint16_t* __restrict revTab = getRevUpperTable(n);
 
     // Stage 0: fused digit-reversed load from `in` + radix-r0 butterfly -> `out`
     if (r0 == 8) {
         constexpr T c = invSqrt2<T>;
         for (std::size_t j = 0; j < numBlocks; ++j) {
-            const std::size_t base = revUpperDigits(plan, j);
+            const std::size_t base =
+                revTab ? static_cast<std::size_t>(revTab[j])
+                       : revUpperDigits(plan, j);
             const T* p0 = in + 2 * base;
             const T* p1 = in + 2 * (base + numBlocks);
             const T* p2 = in + 2 * (base + 2 * numBlocks);
@@ -896,7 +884,9 @@ void cfftL1Iterative(const T* __restrict in, T* __restrict out,
     } else {
         // r0 == 4 (e.g. N == 16)
         for (std::size_t j = 0; j < numBlocks; ++j) {
-            const std::size_t base = revUpperDigits(plan, j);
+            const std::size_t base =
+                revTab ? static_cast<std::size_t>(revTab[j])
+                       : revUpperDigits(plan, j);
             const T* p0 = in + 2 * base;
             const T* p1 = in + 2 * (base + numBlocks);
             const T* p2 = in + 2 * (base + 2 * numBlocks);
@@ -1305,7 +1295,8 @@ inline void applyTwiddleInPlace(Vec<T>* __restrict tile, std::size_t R,
     }
 
     // First segment: k1 == 0 has W == 1 (skip), apply k1 = 1 .. anchorStep - 1
-    applyTwiddleSeg<T>(tile + 1, anchorStep - 1, stepW, stepW);
+    const std::size_t firstEnd = (R < anchorStep) ? R : anchorStep;
+    applyTwiddleSeg<T>(tile + 1, firstEnd - 1, stepW, stepW);
 
     for (std::size_t segStart = anchorStep; segStart < R;
          segStart += anchorStep) {
@@ -1338,7 +1329,8 @@ inline void applyTwiddleCols(Vec<T>* __restrict tile, std::size_t R,
         stepW.im[l] = stepIm[cols[l]];
     }
 
-    applyTwiddleSeg<T>(tile + 1, anchorStep - 1, stepW, stepW);
+    const std::size_t firstEnd = (R < anchorStep) ? R : anchorStep;
+    applyTwiddleSeg<T>(tile + 1, firstEnd - 1, stepW, stepW);
 
     for (std::size_t segStart = anchorStep; segStart < R;
          segStart += anchorStep) {
@@ -1530,16 +1522,8 @@ void cfftFourStepL2Blocked(const T* __restrict in, T* __restrict out,
     const T* __restrict stepBuf = tw + twRSize + twCSize;
     const T* __restrict anchorBuf = stepBuf + 2 * C;
 
-    std::uint16_t permR[kFourStepMaxSubN];
-    std::uint16_t permC[kFourStepMaxSubN];
-    buildDigitRevPerm(planR, R, permR);
-    if (C == R) {
-        for (std::size_t i = 0; i < R; ++i) {
-            permC[i] = permR[i];
-        }
-    } else {
-        buildDigitRevPerm(planC, C, permC);
-    }
+    const std::uint16_t* __restrict permR = getDigitRevPerm(R);
+    const std::uint16_t* __restrict permC = getDigitRevPerm(C);
 
     alignas(64) Vec<T> tile[kFourStepMaxSubN];
 
@@ -1581,16 +1565,8 @@ void cfftFourStep(const T* __restrict in, T* __restrict out,
     const T* __restrict stepBuf = tw + twRSize + twCSize;
     const T* __restrict anchorBuf = stepBuf + 2 * C;
 
-    std::uint16_t permR[kFourStepMaxSubN];
-    std::uint16_t permC[kFourStepMaxSubN];
-    buildDigitRevPerm(planR, R, permR);
-    if (C == R) {
-        for (std::size_t i = 0; i < R; ++i) {
-            permC[i] = permR[i];
-        }
-    } else {
-        buildDigitRevPerm(planC, C, permC);
-    }
+    const std::uint16_t* __restrict permR = getDigitRevPerm(R);
+    const std::uint16_t* __restrict permC = getDigitRevPerm(C);
 
     // Bounded 32 KiB stack tile buffer (1024 * 32 B = 32 KiB)
     alignas(64) Vec<T> tiles[kFourStepMaxSubN];
@@ -1860,6 +1836,409 @@ void transformRecursionFallback(const T* __restrict in, T* __restrict out,
 }
 
 // =============================================================================
+// L1/L2-Resident Stockham Auto-Sort Mixed Radix-8/4 Engine
+// Zero bit-reversal, zero register spilling, 100% unit-stride NEON across
+// Stage 0 and all subsequent stages, ping-ponging between `out` and `scratch`.
+// =============================================================================
+
+template <typename T, bool F>
+inline void stockhamStage0Radix8(const T* __restrict in, T* __restrict dst,
+                                 std::size_t n) noexcept
+{
+    constexpr int W = Vec<T>::W;
+    constexpr T c = invSqrt2<T>;
+    const std::size_t q = n / 8;
+
+    const T* __restrict s0 = in;
+    const T* __restrict s1 = in + 2 * q;
+    const T* __restrict s2 = in + 4 * q;
+    const T* __restrict s3 = in + 6 * q;
+    const T* __restrict s4 = in + 8 * q;
+    const T* __restrict s5 = in + 10 * q;
+    const T* __restrict s6 = in + 12 * q;
+    const T* __restrict s7 = in + 14 * q;
+
+    for (std::size_t j = 0; j < q; j += static_cast<std::size_t>(W)) {
+        Vec<T> v0, v1, v2, v3, v4, v5, v6, v7;
+        for (int l = 0; l < W; ++l) {
+            const std::size_t idx = 2 * (j + static_cast<std::size_t>(l));
+            v0.re[l] = s0[idx];
+            v0.im[l] = s0[idx + 1];
+            v1.re[l] = s1[idx];
+            v1.im[l] = s1[idx + 1];
+            v2.re[l] = s2[idx];
+            v2.im[l] = s2[idx + 1];
+            v3.re[l] = s3[idx];
+            v3.im[l] = s3[idx + 1];
+            v4.re[l] = s4[idx];
+            v4.im[l] = s4[idx + 1];
+            v5.re[l] = s5[idx];
+            v5.im[l] = s5[idx + 1];
+            v6.re[l] = s6[idx];
+            v6.im[l] = s6[idx + 1];
+            v7.re[l] = s7[idx];
+            v7.im[l] = s7[idx + 1];
+        }
+
+        Vec<T> o0, o1, o2, o3, o4, o5, o6, o7;
+        for (int l = 0; l < W; ++l) {
+            const T r0 = v0.re[l], i0 = v0.im[l];
+            const T r1 = v1.re[l], i1 = v1.im[l];
+            const T r2 = v2.re[l], i2 = v2.im[l];
+            const T r3 = v3.re[l], i3 = v3.im[l];
+            const T r4 = v4.re[l], i4 = v4.im[l];
+            const T r5 = v5.re[l], i5 = v5.im[l];
+            const T r6 = v6.re[l], i6 = v6.im[l];
+            const T r7 = v7.re[l], i7 = v7.im[l];
+
+            const T t_s0r = r0 + r4, t_s0i = i0 + i4;
+            const T d0r = r0 - r4, d0i = i0 - i4;
+            const T t_s1r = r1 + r5, t_s1i = i1 + i5;
+            const T d1r = r1 - r5, d1i = i1 - i5;
+            const T t_s2r = r2 + r6, t_s2i = i2 + i6;
+            const T d2r = r2 - r6, d2i = i2 - i6;
+            const T t_s3r = r3 + r7, t_s3i = i3 + i7;
+            const T d3r = r3 - r7, d3i = i3 - i7;
+
+            const T e0r = t_s0r + t_s2r, e0i = t_s0i + t_s2i;
+            const T e1r = t_s0r - t_s2r, e1i = t_s0i - t_s2i;
+            const T e2r = t_s1r + t_s3r, e2i = t_s1i + t_s3i;
+            const T esr = t_s1r - t_s3r, esi = t_s1i - t_s3i;
+            const T e3r = F ? -esi : esi;
+            const T e3i = F ? esr : -esr;
+
+            o0.re[l] = e0r + e2r;
+            o0.im[l] = e0i + e2i;
+            o4.re[l] = e0r - e2r;
+            o4.im[l] = e0i - e2i;
+            o2.re[l] = e1r + e3r;
+            o2.im[l] = e1i + e3i;
+            o6.re[l] = e1r - e3r;
+            o6.im[l] = e1i - e3i;
+
+            const T t1r = F ? (d1r - d1i) * c : (d1r + d1i) * c;
+            const T t1i = F ? (d1r + d1i) * c : (-d1r + d1i) * c;
+            const T t2r = F ? -d2i : d2i;
+            const T t2i = F ? d2r : -d2r;
+            const T t3r = F ? (-d3r - d3i) * c : (-d3r + d3i) * c;
+            const T t3i = F ? (d3r - d3i) * c : (-d3r - d3i) * c;
+
+            const T u0r = d0r + t2r, u0i = d0i + t2i;
+            const T u1r = d0r - t2r, u1i = d0i - t2i;
+            const T u2r = t1r + t3r, u2i = t1i + t3i;
+            const T usr = t1r - t3r, usi = t1i - t3i;
+            const T u3r = F ? -usi : usi;
+            const T u3i = F ? usr : -usr;
+
+            o1.re[l] = u0r + u2r;
+            o1.im[l] = u0i + u2i;
+            o5.re[l] = u0r - u2r;
+            o5.im[l] = u0i - u2i;
+            o3.re[l] = u1r + u3r;
+            o3.im[l] = u1i + u3i;
+            o7.re[l] = u1r - u3r;
+            o7.im[l] = u1i - u3i;
+        }
+
+        for (int l = 0; l < W; ++l) {
+            T* __restrict d = dst + 16 * (j + static_cast<std::size_t>(l));
+            d[0] = o0.re[l];
+            d[1] = o0.im[l];
+            d[2] = o1.re[l];
+            d[3] = o1.im[l];
+            d[4] = o2.re[l];
+            d[5] = o2.im[l];
+            d[6] = o3.re[l];
+            d[7] = o3.im[l];
+            d[8] = o4.re[l];
+            d[9] = o4.im[l];
+            d[10] = o5.re[l];
+            d[11] = o5.im[l];
+            d[12] = o6.re[l];
+            d[13] = o6.im[l];
+            d[14] = o7.re[l];
+            d[15] = o7.im[l];
+        }
+    }
+}
+
+template <typename T, bool F>
+inline void stockhamStage0Radix4(const T* __restrict in, T* __restrict dst,
+                                 std::size_t n) noexcept
+{
+    constexpr int W = Vec<T>::W;
+    const std::size_t q = n / 4;
+
+    const T* __restrict s0 = in;
+    const T* __restrict s1 = in + 2 * q;
+    const T* __restrict s2 = in + 4 * q;
+    const T* __restrict s3 = in + 6 * q;
+
+    for (std::size_t j = 0; j < q; j += static_cast<std::size_t>(W)) {
+        Vec<T> v0, v1, v2, v3;
+        for (int l = 0; l < W; ++l) {
+            const std::size_t idx = 2 * (j + static_cast<std::size_t>(l));
+            v0.re[l] = s0[idx];
+            v0.im[l] = s0[idx + 1];
+            v1.re[l] = s1[idx];
+            v1.im[l] = s1[idx + 1];
+            v2.re[l] = s2[idx];
+            v2.im[l] = s2[idx + 1];
+            v3.re[l] = s3[idx];
+            v3.im[l] = s3[idx + 1];
+        }
+
+        Vec<T> o0, o1, o2, o3;
+        for (int l = 0; l < W; ++l) {
+            const T a0r = v0.re[l] + v2.re[l], a0i = v0.im[l] + v2.im[l];
+            const T a1r = v0.re[l] - v2.re[l], a1i = v0.im[l] - v2.im[l];
+            const T b0r = v1.re[l] + v3.re[l], b0i = v1.im[l] + v3.im[l];
+            const T d1r = v1.re[l] - v3.re[l], d1i = v1.im[l] - v3.im[l];
+            const T b1r = F ? -d1i : d1i;
+            const T b1i = F ? d1r : -d1r;
+            o0.re[l] = a0r + b0r;
+            o0.im[l] = a0i + b0i;
+            o1.re[l] = a1r + b1r;
+            o1.im[l] = a1i + b1i;
+            o2.re[l] = a0r - b0r;
+            o2.im[l] = a0i - b0i;
+            o3.re[l] = a1r - b1r;
+            o3.im[l] = a1i - b1i;
+        }
+
+        for (int l = 0; l < W; ++l) {
+            T* __restrict d = dst + 8 * (j + static_cast<std::size_t>(l));
+            d[0] = o0.re[l];
+            d[1] = o0.im[l];
+            d[2] = o1.re[l];
+            d[3] = o1.im[l];
+            d[4] = o2.re[l];
+            d[5] = o2.im[l];
+            d[6] = o3.re[l];
+            d[7] = o3.im[l];
+        }
+    }
+}
+
+template <typename T, bool F>
+SRFFT_NOINLINE void
+stockhamRadix4Block(const T* __restrict s0, const T* __restrict s1,
+                    const T* __restrict s2, const T* __restrict s3,
+                    T* __restrict d0, T* __restrict d1, T* __restrict d2,
+                    T* __restrict d3, const T* __restrict tw,
+                    std::size_t m) noexcept
+{
+    const T* __restrict w1r = tw;
+    const T* __restrict w1i = tw + m;
+    const T* __restrict w2r = tw + 2 * m;
+    const T* __restrict w2i = tw + 3 * m;
+    const T* __restrict w3r = tw + 4 * m;
+    const T* __restrict w3i = tw + 5 * m;
+
+    for (std::size_t k = 0; k < m; ++k) {
+        const T y0r = s0[2 * k], y0i = s0[2 * k + 1];
+
+        const T x1r = s1[2 * k], x1i = s1[2 * k + 1];
+        const T y1r = x1r * w1r[k] - x1i * w1i[k];
+        const T y1i = x1r * w1i[k] + x1i * w1r[k];
+
+        const T x2r = s2[2 * k], x2i = s2[2 * k + 1];
+        const T y2r = x2r * w2r[k] - x2i * w2i[k];
+        const T y2i = x2r * w2i[k] + x2i * w2r[k];
+
+        const T x3r = s3[2 * k], x3i = s3[2 * k + 1];
+        const T y3r = x3r * w3r[k] - x3i * w3i[k];
+        const T y3i = x3r * w3i[k] + x3i * w3r[k];
+
+        const T a0r = y0r + y2r, a0i = y0i + y2i;
+        const T a1r = y0r - y2r, a1i = y0i - y2i;
+        const T b0r = y1r + y3r, b0i = y1i + y3i;
+        const T d1r = y1r - y3r, d1i = y1i - y3i;
+        const T b1r = F ? -d1i : d1i;
+        const T b1i = F ? d1r : -d1r;
+
+        d0[2 * k] = a0r + b0r;
+        d0[2 * k + 1] = a0i + b0i;
+        d1[2 * k] = a1r + b1r;
+        d1[2 * k + 1] = a1i + b1i;
+        d2[2 * k] = a0r - b0r;
+        d2[2 * k + 1] = a0i - b0i;
+        d3[2 * k] = a1r - b1r;
+        d3[2 * k + 1] = a1i - b1i;
+    }
+}
+
+template <typename T, bool F>
+inline void stockhamStageRadix4(const T* __restrict src, T* __restrict dst,
+                                std::size_t n, std::size_t m,
+                                const T* __restrict tw) noexcept
+{
+    const std::size_t q = n / (4 * m);
+    const std::size_t inStride = 2 * (q * m);
+    const std::size_t outStep = 8 * m;
+
+    for (std::size_t j = 0; j < q; ++j) {
+        const T* s0 = src + 2 * (j * m);
+        T* d0 = dst + j * outStep;
+        stockhamRadix4Block<T, F>(s0, s0 + inStride, s0 + 2 * inStride,
+                                  s0 + 3 * inStride, d0, d0 + 2 * m,
+                                  d0 + 4 * m, d0 + 6 * m, tw, m);
+    }
+}
+
+template <typename T, bool F>
+SRFFT_NOINLINE void
+stockhamRadix8Block(const T* __restrict s0, const T* __restrict s1,
+                    const T* __restrict s2, const T* __restrict s3,
+                    const T* __restrict s4, const T* __restrict s5,
+                    const T* __restrict s6, const T* __restrict s7,
+                    T* __restrict d0, T* __restrict d1, T* __restrict d2,
+                    T* __restrict d3, T* __restrict d4, T* __restrict d5,
+                    T* __restrict d6, T* __restrict d7, const T* __restrict tw,
+                    std::size_t m) noexcept
+{
+    constexpr T c = invSqrt2<T>;
+    const T* __restrict w1r = tw;
+    const T* __restrict w1i = tw + m;
+    const T* __restrict w2r = tw + 2 * m;
+    const T* __restrict w2i = tw + 3 * m;
+    const T* __restrict w3r = tw + 4 * m;
+    const T* __restrict w3i = tw + 5 * m;
+    const T* __restrict w4r = tw + 6 * m;
+    const T* __restrict w4i = tw + 7 * m;
+    const T* __restrict w5r = tw + 8 * m;
+    const T* __restrict w5i = tw + 9 * m;
+    const T* __restrict w6r = tw + 10 * m;
+    const T* __restrict w6i = tw + 11 * m;
+    const T* __restrict w7r = tw + 12 * m;
+    const T* __restrict w7i = tw + 13 * m;
+
+    for (std::size_t k = 0; k < m; ++k) {
+        const T y0r = s0[2 * k], y0i = s0[2 * k + 1];
+        const T y4r = s4[2 * k] * w4r[k] - s4[2 * k + 1] * w4i[k];
+        const T y4i = s4[2 * k] * w4i[k] + s4[2 * k + 1] * w4r[k];
+        const T t_s0r = y0r + y4r, t_s0i = y0i + y4i;
+        const T d0r = y0r - y4r, d0i = y0i - y4i;
+
+        const T y2r = s2[2 * k] * w2r[k] - s2[2 * k + 1] * w2i[k];
+        const T y2i = s2[2 * k] * w2i[k] + s2[2 * k + 1] * w2r[k];
+        const T y6r = s6[2 * k] * w6r[k] - s6[2 * k + 1] * w6i[k];
+        const T y6i = s6[2 * k] * w6i[k] + s6[2 * k + 1] * w6r[k];
+        const T t_s2r = y2r + y6r, t_s2i = y2i + y6i;
+        const T d2r = y2r - y6r, d2i = y2i - y6i;
+
+        const T y1r = s1[2 * k] * w1r[k] - s1[2 * k + 1] * w1i[k];
+        const T y1i = s1[2 * k] * w1i[k] + s1[2 * k + 1] * w1r[k];
+        const T y5r = s5[2 * k] * w5r[k] - s5[2 * k + 1] * w5i[k];
+        const T y5i = s5[2 * k] * w5i[k] + s5[2 * k + 1] * w5r[k];
+        const T t_s1r = y1r + y5r, t_s1i = y1i + y5i;
+        const T d1r = y1r - y5r, d1i = y1i - y5i;
+
+        const T y3r = s3[2 * k] * w3r[k] - s3[2 * k + 1] * w3i[k];
+        const T y3i = s3[2 * k] * w3i[k] + s3[2 * k + 1] * w3r[k];
+        const T y7r = s7[2 * k] * w7r[k] - s7[2 * k + 1] * w7i[k];
+        const T y7i = s7[2 * k] * w7i[k] + s7[2 * k + 1] * w7r[k];
+        const T t_s3r = y3r + y7r, t_s3i = y3i + y7i;
+        const T d3r = y3r - y7r, d3i = y3i - y7i;
+
+        const T e0r = t_s0r + t_s2r, e0i = t_s0i + t_s2i;
+        const T e1r = t_s0r - t_s2r, e1i = t_s0i - t_s2i;
+        const T e2r = t_s1r + t_s3r, e2i = t_s1i + t_s3i;
+        const T esr = t_s1r - t_s3r, esi = t_s1i - t_s3i;
+        const T e3r = F ? -esi : esi;
+        const T e3i = F ? esr : -esr;
+
+        d0[2 * k] = e0r + e2r;
+        d0[2 * k + 1] = e0i + e2i;
+        d4[2 * k] = e0r - e2r;
+        d4[2 * k + 1] = e0i - e2i;
+        d2[2 * k] = e1r + e3r;
+        d2[2 * k + 1] = e1i + e3i;
+        d6[2 * k] = e1r - e3r;
+        d6[2 * k + 1] = e1i - e3i;
+
+        const T t1r = F ? (d1r - d1i) * c : (d1r + d1i) * c;
+        const T t1i = F ? (d1r + d1i) * c : (-d1r + d1i) * c;
+        const T t2r = F ? -d2i : d2i;
+        const T t2i = F ? d2r : -d2r;
+        const T t3r = F ? (-d3r - d3i) * c : (-d3r + d3i) * c;
+        const T t3i = F ? (d3r - d3i) * c : (-d3r - d3i) * c;
+
+        const T u0r = d0r + t2r, u0i = d0i + t2i;
+        const T u1r = d0r - t2r, u1i = d0i - t2i;
+        const T u2r = t1r + t3r, u2i = t1i + t3i;
+        const T usr = t1r - t3r, usi = t1i - t3i;
+        const T u3r = F ? -usi : usi;
+        const T u3i = F ? usr : -usr;
+
+        d1[2 * k] = u0r + u2r;
+        d1[2 * k + 1] = u0i + u2i;
+        d5[2 * k] = u0r - u2r;
+        d5[2 * k + 1] = u0i - u2i;
+        d3[2 * k] = u1r + u3r;
+        d3[2 * k + 1] = u1i + u3i;
+        d7[2 * k] = u1r - u3r;
+        d7[2 * k + 1] = u1i - u3i;
+    }
+}
+
+template <typename T, bool F>
+inline void stockhamStageRadix8(const T* __restrict src, T* __restrict dst,
+                                std::size_t n, std::size_t m,
+                                const T* __restrict tw) noexcept
+{
+    const std::size_t q = n / (8 * m);
+    const std::size_t inStride = 2 * (q * m);
+    const std::size_t outStep = 16 * m;
+
+    for (std::size_t j = 0; j < q; ++j) {
+        const T* s0 = src + 2 * (j * m);
+        T* d0 = dst + j * outStep;
+        stockhamRadix8Block<T, F>(
+            s0, s0 + inStride, s0 + 2 * inStride, s0 + 3 * inStride,
+            s0 + 4 * inStride, s0 + 5 * inStride, s0 + 6 * inStride,
+            s0 + 7 * inStride, d0, d0 + 2 * m, d0 + 4 * m, d0 + 6 * m,
+            d0 + 8 * m, d0 + 10 * m, d0 + 12 * m, d0 + 14 * m, tw, m);
+    }
+}
+
+template <typename T, bool F>
+void cfftStockham(const T* __restrict in, T* __restrict out,
+                  T* __restrict scratch, const T* __restrict tw,
+                  std::size_t n) noexcept
+{
+    const RadixPlan plan = makeRadixPlan(n);
+    T* curDst = (plan.numStages & 1) ? out : scratch;
+    T* nextDst = (plan.numStages & 1) ? scratch : out;
+
+    if (plan.radices[0] == 8) {
+        stockhamStage0Radix8<T, F>(in, curDst, n);
+    } else {
+        stockhamStage0Radix4<T, F>(in, curDst, n);
+    }
+
+    T* curSrc = curDst;
+    curDst = nextDst;
+
+    std::size_t m = static_cast<std::size_t>(plan.radices[0]);
+    std::size_t twOff = 0;
+    for (int s = 1; s < plan.numStages; ++s) {
+        if (plan.radices[s] == 8) {
+            stockhamStageRadix8<T, F>(curSrc, curDst, n, m, tw + twOff);
+            twOff += 14 * m;
+            m *= 8;
+        } else {
+            stockhamStageRadix4<T, F>(curSrc, curDst, n, m, tw + twOff);
+            twOff += 6 * m;
+            m *= 4;
+        }
+        T* tmp = curSrc;
+        curSrc = curDst;
+        curDst = tmp;
+    }
+}
+
+// =============================================================================
 // Core CFFT Dispatch (Raw Interleaved T* In/Out — Zero Copy for Both CFFT/RFFT)
 // =============================================================================
 
@@ -1868,7 +2247,7 @@ void cfftCore(const T* __restrict in, T* __restrict out,
               const T* __restrict tw, std::size_t nfft,
               T* __restrict scratch = nullptr) noexcept
 {
-    if (nfft < kFourStepMinN<T>) {
+    if (nfft <= 8) {
         switch (nfft) {
         case 1:
             cfftBase1<T, F>(in, out);
@@ -1883,9 +2262,25 @@ void cfftCore(const T* __restrict in, T* __restrict out,
             cfftBase8<T, F>(in, out);
             return;
         default:
-            cfftL1Iterative<T, F>(in, out, tw, nfft);
             return;
         }
+    }
+
+    if (nfft < kFourStepMinN<T>) {
+        if constexpr (sizeof(T) == 4) {
+            if (scratch != nullptr) {
+                cfftStockham<T, F>(in, out, scratch, tw, nfft);
+                return;
+            }
+            constexpr std::size_t kStackStockhamMaxN = 2048;
+            if (nfft <= kStackStockhamMaxN) {
+                alignas(64) T stackScratch[2 * kStackStockhamMaxN];
+                cfftStockham<T, F>(in, out, stackScratch, tw, nfft);
+                return;
+            }
+        }
+        cfftL1Iterative<T, F>(in, out, tw, nfft);
+        return;
     }
 
     if (nfft <= kFourStepMaxN) {
@@ -1928,6 +2323,7 @@ inline void rfftForwardUnscramble(T* __restrict outRaw,
                                   const T* __restrict twIm,
                                   std::size_t nfft) noexcept
 {
+    constexpr std::size_t B = static_cast<std::size_t>(Vec<T>::W);
     const std::size_t halfN = nfft / 2;
     const std::size_t quarterN = nfft / 4;
 
@@ -1942,91 +2338,53 @@ inline void rfftForwardUnscramble(T* __restrict outRaw,
         return;
     }
 
+    alignas(16) T ar[B], ai[B], br[B], bi[B], trBuf[B], tiBuf[B];
+    alignas(16) T oLoR[B], oLoI[B], oHiR[B], oHiI[B];
+
     std::size_t idx = 1;
-    if constexpr (sizeof(T) == 4) {
-        constexpr std::size_t B = 32;
-        alignas(16) T ar[B], ai[B], br[B], bi[B];
-        alignas(16) T oLoR[B], oLoI[B], oHiR[B], oHiI[B];
+    // Forward-load both lower and upper halves so GCC emits 100% NEON ld2/st2
+    for (; idx + B <= quarterN; idx += B) {
+        const T* __restrict pLo = outRaw + 2 * idx;
+        const T* __restrict pHiFwd = outRaw + 2 * (halfN - idx - B + 1);
+        const T* __restrict wr = twRe + idx;
+        const T* __restrict wi = twIm + idx;
 
-        for (; idx + B <= quarterN; idx += B) {
-            const T* __restrict pLo = outRaw + 2 * idx;
-            const T* __restrict pHi = outRaw + 2 * (halfN - idx);
-            if (idx + 2 * B <= quarterN) {
-                SRFFT_PREFETCH_R(pLo + 2 * B);
-                SRFFT_PREFETCH_R(pHi - 2 * B);
-            }
-            const T* __restrict wr = twRe + idx;
-            const T* __restrict wi = twIm + idx;
-
-            for (std::size_t k = 0; k < B; ++k) {
-                ar[k] = pLo[2 * k];
-                ai[k] = pLo[2 * k + 1];
-            }
-            for (std::size_t k = 0; k < B; ++k) {
-                const std::ptrdiff_t off = -2 * static_cast<std::ptrdiff_t>(k);
-                br[k] = pHi[off];
-                bi[k] = pHi[off + 1];
-            }
-
-            for (std::size_t k = 0; k < B; ++k) {
-                const T er = T(0.5) * (ar[k] + br[k]);
-                const T ei = T(0.5) * (ai[k] - bi[k]);
-                const T orr = T(0.5) * (ai[k] + bi[k]);
-                const T ori = T(-0.5) * (ar[k] - br[k]);
-                const T tr = orr * wr[k] - ori * wi[k];
-                const T ti = orr * wi[k] + ori * wr[k];
-                oLoR[k] = er + tr;
-                oLoI[k] = ei + ti;
-                oHiR[k] = er - tr;
-                oHiI[k] = -(ei - ti);
-            }
-
-            T* __restrict dLo = outRaw + 2 * idx;
-            T* __restrict dHi = outRaw + 2 * (halfN - idx);
-            for (std::size_t k = 0; k < B; ++k) {
-                dLo[2 * k] = oLoR[k];
-                dLo[2 * k + 1] = oLoI[k];
-            }
-            for (std::size_t k = 0; k < B; ++k) {
-                const std::ptrdiff_t off = -2 * static_cast<std::ptrdiff_t>(k);
-                dHi[off] = oHiR[k];
-                dHi[off + 1] = oHiI[k];
-            }
+        for (std::size_t k = 0; k < B; ++k) {
+            ar[k] = pLo[2 * k];
+            ai[k] = pLo[2 * k + 1];
+            trBuf[k] = pHiFwd[2 * k];
+            tiBuf[k] = pHiFwd[2 * k + 1];
         }
-    } else {
-        for (; idx + 2 <= quarterN; idx += 2) {
-            const T* __restrict pLo = outRaw + 2 * idx;
-            const T* __restrict pHi = outRaw + 2 * (halfN - idx);
-            T ar[2], ai[2], br[2], bi[2], wr[2], wi[2];
-            T oLoR[2], oLoI[2], oHiR[2], oHiI[2];
-            for (int l = 0; l < 2; ++l) {
-                ar[l] = pLo[2 * l];
-                ai[l] = pLo[2 * l + 1];
-                br[l] = pHi[-2 * l];
-                bi[l] = pHi[-2 * l + 1];
-                wr[l] = twRe[idx + static_cast<std::size_t>(l)];
-                wi[l] = twIm[idx + static_cast<std::size_t>(l)];
-            }
-            for (int l = 0; l < 2; ++l) {
-                const T er = T(0.5) * (ar[l] + br[l]);
-                const T ei = T(0.5) * (ai[l] - bi[l]);
-                const T orr = T(0.5) * (ai[l] + bi[l]);
-                const T ori = T(-0.5) * (ar[l] - br[l]);
-                const T tr = orr * wr[l] - ori * wi[l];
-                const T ti = orr * wi[l] + ori * wr[l];
-                oLoR[l] = er + tr;
-                oLoI[l] = ei + ti;
-                oHiR[l] = er - tr;
-                oHiI[l] = -(ei - ti);
-            }
-            T* __restrict dLo = outRaw + 2 * idx;
-            T* __restrict dHi = outRaw + 2 * (halfN - idx);
-            for (int l = 0; l < 2; ++l) {
-                dLo[2 * l] = oLoR[l];
-                dLo[2 * l + 1] = oLoI[l];
-                dHi[-2 * l] = oHiR[l];
-                dHi[-2 * l + 1] = oHiI[l];
-            }
+        for (std::size_t k = 0; k < B; ++k) {
+            br[k] = trBuf[B - 1 - k];
+            bi[k] = tiBuf[B - 1 - k];
+        }
+
+        for (std::size_t k = 0; k < B; ++k) {
+            const T er = T(0.5) * (ar[k] + br[k]);
+            const T ei = T(0.5) * (ai[k] - bi[k]);
+            const T orr = T(0.5) * (ai[k] + bi[k]);
+            const T ori = T(-0.5) * (ar[k] - br[k]);
+            const T tr = orr * wr[k] - ori * wi[k];
+            const T ti = orr * wi[k] + ori * wr[k];
+            oLoR[k] = er + tr;
+            oLoI[k] = ei + ti;
+            oHiR[k] = er - tr;
+            oHiI[k] = -(ei - ti);
+        }
+
+        for (std::size_t k = 0; k < B; ++k) {
+            trBuf[k] = oHiR[B - 1 - k];
+            tiBuf[k] = oHiI[B - 1 - k];
+        }
+
+        T* __restrict dLo = outRaw + 2 * idx;
+        T* __restrict dHiFwd = outRaw + 2 * (halfN - idx - B + 1);
+        for (std::size_t k = 0; k < B; ++k) {
+            dLo[2 * k] = oLoR[k];
+            dLo[2 * k + 1] = oLoI[k];
+            dHiFwd[2 * k] = trBuf[k];
+            dHiFwd[2 * k + 1] = tiBuf[k];
         }
     }
 
@@ -2086,23 +2444,23 @@ void rfftForwardFourStepFusedImpl(const T* __restrict in, T* __restrict out,
     const T* __restrict colRe = rowIm + C;
     const T* __restrict colIm = colRe + R;
 
-    std::uint16_t permR[kFourStepMaxSubN];
-    std::uint16_t permC[kFourStepMaxSubN];
-    buildDigitRevPerm(planR, R, permR);
-    if (C == R) {
-        for (std::size_t i = 0; i < R; ++i) {
-            permC[i] = permR[i];
-        }
-    } else {
-        buildDigitRevPerm(planC, C, permC);
-    }
+    const std::uint16_t* __restrict permR = getDigitRevPerm(R);
+    const std::uint16_t* __restrict permC = getDigitRevPerm(C);
 
     alignas(64) Vec<T> tile[kFourStepMaxSubN];
 
-    // Step 1: identical L2-blocked column FFTs (in -> out)
-    constexpr std::size_t kStep1B = (sizeof(T) == 4) ? 32 : 16;
-    fourStep1L2Strip<T, false, kStep1B>(in, out, stripBuf, tile, R, C, planR,
-                                        permR, twR, stepBuf, anchorBuf);
+    // Step 1: L2-blocked column FFTs (in -> out)
+    if (C >= 128) {
+        constexpr std::size_t kStep1B = (sizeof(T) == 4) ? 32 : 16;
+        fourStep1L2Strip<T, false, kStep1B>(in, out, stripBuf, tile, R, C,
+                                            planR, permR, twR, stepBuf,
+                                            anchorBuf);
+    } else {
+        constexpr std::size_t kStep1B = (sizeof(T) == 4) ? 16 : 8;
+        fourStep1L2Strip<T, false, kStep1B>(in, out, stripBuf, tile, R, C,
+                                            planR, permR, twR, stepBuf,
+                                            anchorBuf);
+    }
 
     // Step 2: paired mirror strips (stripA + stripB = 2 * B * C complex)
     // with RFFT unscramble fused directly into the scatter back to `out`.
@@ -2363,16 +2721,8 @@ void rfftInverseFourStepFusedImpl(const T* __restrict in, T* __restrict out,
     const T* __restrict colRe = rowIm + R;
     const T* __restrict colIm = colRe + C;
 
-    std::uint16_t permR[kFourStepMaxSubN];
-    std::uint16_t permC[kFourStepMaxSubN];
-    buildDigitRevPerm(planR, R, permR);
-    if (C == R) {
-        for (std::size_t i = 0; i < R; ++i) {
-            permC[i] = permR[i];
-        }
-    } else {
-        buildDigitRevPerm(planC, C, permC);
-    }
+    const std::uint16_t* __restrict permR = getDigitRevPerm(R);
+    const std::uint16_t* __restrict permC = getDigitRevPerm(C);
 
     alignas(64) Vec<T> tile[kFourStepMaxSubN];
 
@@ -2602,10 +2952,487 @@ void rfftInverseFourStepFusedImpl(const T* __restrict in, T* __restrict out,
         processContiguousStrip(stripB, cBTail);
     }
 
-    // Step 2: identical L2-blocked column FFTs (out -> out)
-    constexpr std::size_t kStep2B = (sizeof(T) == 4) ? 32 : 16;
-    fourStep2L2Strip<T, true, kStep2B>(out, stripBuf, tile, R, C, planC, permC,
-                                       twC);
+    // Step 2: L2-blocked column FFTs (out -> out)
+    if (R >= 128) {
+        constexpr std::size_t kStep2B = (sizeof(T) == 4) ? 32 : 16;
+        fourStep2L2Strip<T, true, kStep2B>(out, stripBuf, tile, R, C, planC,
+                                           permC, twC);
+    } else {
+        constexpr std::size_t kStep2B = (sizeof(T) == 4) ? 16 : 8;
+        fourStep2L2Strip<T, true, kStep2B>(out, stripBuf, tile, R, C, planC,
+                                           permC, twC);
+    }
+}
+
+// Direct (zero-stripBuf) fused Four-Step RFFT for L2-resident sizes
+// (halfN <= 16384 float / 8192 double, where R, C <= 128 and 2*C tiles = <= 8 KiB).
+// Avoids all L2 strip-buffer copies while still fusing unscramble/pack into Step 2/1.
+template <typename T>
+void rfftForwardFourStepDirectFused(const T* __restrict in, T* __restrict out,
+                                    const T* __restrict cfftTw,
+                                    const T* __restrict rfftTw,
+                                    std::size_t halfN) noexcept
+{
+    constexpr int W = Vec<T>::W;
+    constexpr std::size_t kMaxDirectSubN = 128;
+
+    std::size_t R = 0;
+    std::size_t C = 0;
+    chooseFourStepFactors(halfN, R, C);
+
+    const RadixPlan planR = makeRadixPlan(R);
+    const RadixPlan planC = makeRadixPlan(C);
+
+    const std::size_t twRSize =
+        2 * (R - static_cast<std::size_t>(planR.radices[0]));
+    const std::size_t twCSize =
+        2 * (C - static_cast<std::size_t>(planC.radices[0]));
+    const T* __restrict twR = cfftTw;
+    const T* __restrict twC = cfftTw + twRSize;
+    const T* __restrict stepBuf = cfftTw + twRSize + twCSize;
+    const T* __restrict anchorBuf = stepBuf + 2 * C;
+
+    const T* __restrict rowRe = rfftTw;
+    const T* __restrict rowIm = rowRe + C;
+    const T* __restrict colRe = rowIm + C;
+    const T* __restrict colIm = colRe + R;
+
+    const std::uint16_t* __restrict permR = getDigitRevPerm(R);
+    const std::uint16_t* __restrict permC = getDigitRevPerm(C);
+
+    alignas(64) Vec<T> tiles[2 * kMaxDirectSubN];
+    Vec<T>* __restrict tileA = tiles;
+    Vec<T>* __restrict tileB = tiles + kMaxDirectSubN;
+
+    // Step 1: Direct column FFTs (2*W columns at a time, zero stripBuf)
+    {
+        constexpr std::size_t B = static_cast<std::size_t>(2 * W);
+        for (std::size_t c0 = 0; c0 < C; c0 += B) {
+            for (std::size_t r = 0; r < R; ++r) {
+                const T* __restrict src = in + 2 * (r * C + c0);
+                const std::size_t d = permR[r];
+                Vec<T>& v0 = tileA[d];
+                Vec<T>& v1 = tileB[d];
+                for (int l = 0; l < W; ++l) {
+                    v0.re[l] = src[2 * l];
+                    v0.im[l] = src[2 * l + 1];
+                }
+                for (int l = 0; l < W; ++l) {
+                    v1.re[l] = src[2 * (W + l)];
+                    v1.im[l] = src[2 * (W + l) + 1];
+                }
+            }
+            fftVecInPlace<T, false>(tileA, R, planR, twR);
+            applyTwiddleInPlace<T>(tileA, R, C, c0, stepBuf, anchorBuf);
+            storeTransposedTile<T>(tileA, out, R, c0);
+
+            fftVecInPlace<T, false>(tileB, R, planR, twR);
+            applyTwiddleInPlace<T>(tileB, R, C, c0 + W, stepBuf, anchorBuf);
+            storeTransposedTile<T>(tileB, out, R, c0 + W);
+        }
+    }
+
+    // Step 2: Paired mirror W-wide tiles with fused RFFT unscramble (zero stripBuf)
+    const std::size_t numPairs = R / static_cast<std::size_t>(2 * W);
+    for (std::size_t p = 0; p + 1 < numPairs; ++p) {
+        const std::size_t kA = 1 + p * static_cast<std::size_t>(W);
+        const std::size_t kB = R - (p + 1) * static_cast<std::size_t>(W);
+
+        for (std::size_t c = 0; c < C; ++c) {
+            const T* __restrict sA = out + 2 * (c * R + kA);
+            const T* __restrict sB = out + 2 * (c * R + kB);
+            const std::size_t d = permC[c];
+            Vec<T>& vA = tileA[d];
+            Vec<T>& vB = tileB[d];
+            for (int l = 0; l < W; ++l) {
+                vA.re[l] = sA[2 * l];
+                vA.im[l] = sA[2 * l + 1];
+            }
+            for (int l = 0; l < W; ++l) {
+                vB.re[l] = sB[2 * l];
+                vB.im[l] = sB[2 * l + 1];
+            }
+        }
+
+        fftVecInPlace<T, false>(tileA, C, planC, twC);
+        fftVecInPlace<T, false>(tileB, C, planC, twC);
+
+        const T* __restrict cReA = colRe + kA;
+        const T* __restrict cImA = colIm + kA;
+        for (std::size_t k2 = 0; k2 < C; ++k2) {
+            const std::size_t k2Mir = C - 1 - k2;
+            const Vec<T>& vA = tileA[k2];
+            const Vec<T>& vB = tileB[k2Mir];
+            T* __restrict dA = out + 2 * (k2 * R + kA);
+            T* __restrict dB = out + 2 * (k2Mir * R + kB);
+            const T wrRow = rowRe[k2];
+            const T wiRow = rowIm[k2];
+
+            Vec<T> oB;
+            for (int l = 0; l < W; ++l) {
+                const int lMir = W - 1 - l;
+                const T ar = vA.re[l], ai = vA.im[l];
+                const T br = vB.re[lMir], bi = vB.im[lMir];
+                const T wr = wrRow * cReA[l] - wiRow * cImA[l];
+                const T wi = wrRow * cImA[l] + wiRow * cReA[l];
+                const T er = T(0.5) * (ar + br);
+                const T ei = T(0.5) * (ai - bi);
+                const T orr = T(0.5) * (ai + bi);
+                const T ori = T(-0.5) * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                dA[2 * l] = er + tr;
+                dA[2 * l + 1] = ei + ti;
+                oB.re[lMir] = er - tr;
+                oB.im[lMir] = -(ei - ti);
+            }
+            for (int l = 0; l < W; ++l) {
+                dB[2 * l] = oB.re[l];
+                dB[2 * l + 1] = oB.im[l];
+            }
+        }
+    }
+
+    // Final pair:
+    //   tileA: lane 0 = col 0,   lanes 1..W-1 = cols [R/2 - W + 1 .. R/2 - 1]
+    //   tileB: lane 0 = col R/2, lanes 1..W-1 = cols [R/2 + 1 .. R/2 + W - 1]
+    {
+        const std::size_t kATail = R / 2 - static_cast<std::size_t>(W) + 1;
+        const std::size_t kBTail = R / 2;
+
+        for (std::size_t c = 0; c < C; ++c) {
+            const std::size_t d = permC[c];
+            const T* __restrict src0 = out + 2 * (c * R);
+            const T* __restrict srcAT = out + 2 * (c * R + kATail);
+            const T* __restrict srcBT = out + 2 * (c * R + kBTail);
+            Vec<T>& vA = tileA[d];
+            Vec<T>& vB = tileB[d];
+            vA.re[0] = src0[0];
+            vA.im[0] = src0[1];
+            for (int l = 1; l < W; ++l) {
+                vA.re[l] = srcAT[2 * (l - 1)];
+                vA.im[l] = srcAT[2 * (l - 1) + 1];
+            }
+            for (int l = 0; l < W; ++l) {
+                vB.re[l] = srcBT[2 * l];
+                vB.im[l] = srcBT[2 * l + 1];
+            }
+        }
+
+        fftVecInPlace<T, false>(tileA, C, planC, twC);
+        fftVecInPlace<T, false>(tileB, C, planC, twC);
+
+        for (std::size_t k2 = 0; k2 < C; ++k2) {
+            const std::size_t k2Mir = C - 1 - k2;
+            const Vec<T>& vA = tileA[k2];
+            const Vec<T>& vB = tileB[k2Mir];
+            T* __restrict dA = out + 2 * (k2 * R + kATail);
+            T* __restrict dB = out + 2 * (k2Mir * R + R / 2 + 1);
+            const T wrRow = rowRe[k2];
+            const T wiRow = rowIm[k2];
+            for (int u = 1; u < W; ++u) {
+                const std::size_t colIdx =
+                    kATail + static_cast<std::size_t>(u - 1);
+                const int uMir = W - u;
+                const T ar = vA.re[u], ai = vA.im[u];
+                const T br = vB.re[uMir], bi = vB.im[uMir];
+                const T wr = wrRow * colRe[colIdx] - wiRow * colIm[colIdx];
+                const T wi = wrRow * colIm[colIdx] + wiRow * colRe[colIdx];
+                const T er = T(0.5) * (ar + br);
+                const T ei = T(0.5) * (ai - bi);
+                const T orr = T(0.5) * (ai + bi);
+                const T ori = T(-0.5) * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                dA[2 * (u - 1)] = er + tr;
+                dA[2 * (u - 1) + 1] = ei + ti;
+                dB[2 * (uMir - 1)] = er - tr;
+                dB[2 * (uMir - 1) + 1] = -(ei - ti);
+            }
+        }
+
+        // Self-mirroring col 0 (tileA lane 0)
+        {
+            const T dcR = tileA[0].re[0], dcI = tileA[0].im[0];
+            out[0] = dcR + dcI;
+            out[1] = T(0);
+            out[2 * halfN] = dcR - dcI;
+            out[2 * halfN + 1] = T(0);
+
+            const std::size_t halfC = C / 2;
+            out[2 * (halfC * R)] = tileA[halfC].re[0];
+            out[2 * (halfC * R) + 1] = -tileA[halfC].im[0];
+
+            for (std::size_t k2 = 1; k2 < halfC; ++k2) {
+                const std::size_t k2Mir = C - k2;
+                const T ar = tileA[k2].re[0], ai = tileA[k2].im[0];
+                const T br = tileA[k2Mir].re[0], bi = tileA[k2Mir].im[0];
+                const T wr = rowRe[k2], wi = rowIm[k2];
+                const T er = T(0.5) * (ar + br);
+                const T ei = T(0.5) * (ai - bi);
+                const T orr = T(0.5) * (ai + bi);
+                const T ori = T(-0.5) * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                out[2 * (k2 * R)] = er + tr;
+                out[2 * (k2 * R) + 1] = ei + ti;
+                out[2 * (k2Mir * R)] = er - tr;
+                out[2 * (k2Mir * R) + 1] = -(ei - ti);
+            }
+        }
+
+        // Self-mirroring col R/2 (tileB lane 0)
+        {
+            const std::size_t halfC = C / 2;
+            const T cR = colRe[R / 2], cI = colIm[R / 2];
+            for (std::size_t k2 = 0; k2 < halfC; ++k2) {
+                const std::size_t k2Mir = C - 1 - k2;
+                const T ar = tileB[k2].re[0], ai = tileB[k2].im[0];
+                const T br = tileB[k2Mir].re[0], bi = tileB[k2Mir].im[0];
+                const T wr = rowRe[k2] * cR - rowIm[k2] * cI;
+                const T wi = rowRe[k2] * cI + rowIm[k2] * cR;
+                const T er = T(0.5) * (ar + br);
+                const T ei = T(0.5) * (ai - bi);
+                const T orr = T(0.5) * (ai + bi);
+                const T ori = T(-0.5) * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                out[2 * (k2 * R + R / 2)] = er + tr;
+                out[2 * (k2 * R + R / 2) + 1] = ei + ti;
+                out[2 * (k2Mir * R + R / 2)] = er - tr;
+                out[2 * (k2Mir * R + R / 2) + 1] = -(ei - ti);
+            }
+        }
+    }
+}
+
+template <typename T>
+void rfftInverseFourStepDirectFused(const T* __restrict in, T* __restrict out,
+                                    const T* __restrict cfftTw,
+                                    const T* __restrict rfftTw,
+                                    std::size_t halfN, T scale) noexcept
+{
+    constexpr int W = Vec<T>::W;
+    constexpr std::size_t kMaxDirectSubN = 128;
+
+    std::size_t R = 0;
+    std::size_t C = 0;
+    chooseFourStepFactors(halfN, R, C);
+
+    const RadixPlan planR = makeRadixPlan(R);
+    const RadixPlan planC = makeRadixPlan(C);
+
+    const std::size_t twRSize =
+        2 * (R - static_cast<std::size_t>(planR.radices[0]));
+    const std::size_t twCSize =
+        2 * (C - static_cast<std::size_t>(planC.radices[0]));
+    const T* __restrict twR = cfftTw;
+    const T* __restrict twC = cfftTw + twRSize;
+    const T* __restrict stepBuf = cfftTw + twRSize + twCSize;
+    const T* __restrict anchorBuf = stepBuf + 2 * C;
+
+    const T* __restrict rowRe = rfftTw;
+    const T* __restrict rowIm = rowRe + R;
+    const T* __restrict colRe = rowIm + R;
+    const T* __restrict colIm = colRe + C;
+
+    const std::uint16_t* __restrict permR = getDigitRevPerm(R);
+    const std::uint16_t* __restrict permC = getDigitRevPerm(C);
+
+    alignas(64) Vec<T> tiles[2 * kMaxDirectSubN];
+    Vec<T>* __restrict tileA = tiles;
+    Vec<T>* __restrict tileB = tiles + kMaxDirectSubN;
+
+    // Step 1: Paired mirror W-wide tiles with fused RFFT pack (+ scale), zero stripBuf
+    const std::size_t numPairs = C / static_cast<std::size_t>(2 * W);
+    for (std::size_t p = 0; p + 1 < numPairs; ++p) {
+        const std::size_t cA = 1 + p * static_cast<std::size_t>(W);
+        const std::size_t cB = C - (p + 1) * static_cast<std::size_t>(W);
+        const T* __restrict cReA = colRe + cA;
+        const T* __restrict cImA = colIm + cA;
+
+        for (std::size_t r = 0; r < R; ++r) {
+            const std::size_t rMir = R - 1 - r;
+            const T* __restrict pA = in + 2 * (r * C + cA);
+            const T* __restrict pB = in + 2 * (rMir * C + cB);
+            Vec<T>& vA = tileA[permR[r]];
+            Vec<T>& vB = tileB[permR[rMir]];
+            const T wrRow = rowRe[r];
+            const T wiRow = rowIm[r];
+
+            Vec<T> bTmp;
+            for (int l = 0; l < W; ++l) {
+                bTmp.re[l] = pB[2 * l];
+                bTmp.im[l] = pB[2 * l + 1];
+            }
+            for (int l = 0; l < W; ++l) {
+                const int lMir = W - 1 - l;
+                const T ar = pA[2 * l], ai = pA[2 * l + 1];
+                const T br = bTmp.re[lMir], bi = bTmp.im[lMir];
+                const T wr = wrRow * cReA[l] - wiRow * cImA[l];
+                const T wi = wrRow * cImA[l] + wiRow * cReA[l];
+                const T er = scale * (ar + br);
+                const T ei = scale * (ai - bi);
+                const T orr = -scale * (ai + bi);
+                const T ori = scale * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                vA.re[l] = er + tr;
+                vA.im[l] = ei + ti;
+                vB.re[lMir] = er - tr;
+                vB.im[lMir] = -(ei - ti);
+            }
+        }
+
+        fftVecInPlace<T, true>(tileA, R, planR, twR);
+        applyTwiddleInPlace<T>(tileA, R, C, cA, stepBuf, anchorBuf);
+        storeTransposedTile<T>(tileA, out, R, cA);
+
+        fftVecInPlace<T, true>(tileB, R, planR, twR);
+        applyTwiddleInPlace<T>(tileB, R, C, cB, stepBuf, anchorBuf);
+        storeTransposedTile<T>(tileB, out, R, cB);
+    }
+
+    // Final pair:
+    //   tileA: lane 0 = col 0,   lanes 1..W-1 = cols [C/2 - W + 1 .. C/2 - 1]
+    //   tileB: lane 0 = col C/2, lanes 1..W-1 = cols [C/2 + 1 .. C/2 + W - 1]
+    {
+        const std::size_t cATail = C / 2 - static_cast<std::size_t>(W) + 1;
+        const std::size_t cBTail = C / 2;
+
+        for (std::size_t r = 0; r < R; ++r) {
+            const std::size_t rMir = R - 1 - r;
+            const T* __restrict pA = in + 2 * (r * C + cATail);
+            const T* __restrict pB = in + 2 * (rMir * C + C / 2 + 1);
+            Vec<T>& vA = tileA[permR[r]];
+            Vec<T>& vB = tileB[permR[rMir]];
+            const T wrRow = rowRe[r];
+            const T wiRow = rowIm[r];
+            for (int u = 1; u < W; ++u) {
+                const std::size_t colIdx =
+                    cATail + static_cast<std::size_t>(u - 1);
+                const int uMir = W - u;
+                const T ar = pA[2 * (u - 1)], ai = pA[2 * (u - 1) + 1];
+                const T br = pB[2 * (uMir - 1)], bi = pB[2 * (uMir - 1) + 1];
+                const T wr = wrRow * colRe[colIdx] - wiRow * colIm[colIdx];
+                const T wi = wrRow * colIm[colIdx] + wiRow * colRe[colIdx];
+                const T er = scale * (ar + br);
+                const T ei = scale * (ai - bi);
+                const T orr = -scale * (ai + bi);
+                const T ori = scale * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                vA.re[u] = er + tr;
+                vA.im[u] = ei + ti;
+                vB.re[uMir] = er - tr;
+                vB.im[uMir] = -(ei - ti);
+            }
+        }
+
+        // Self-mirroring col 0 -> tileA lane 0
+        {
+            const T dc = in[0], nyq = in[2 * halfN];
+            tileA[permR[0]].re[0] = scale * (dc + nyq);
+            tileA[permR[0]].im[0] = scale * (dc - nyq);
+
+            const std::size_t halfR = R / 2;
+            const T qR = in[2 * (halfR * C)];
+            const T qI = in[2 * (halfR * C) + 1];
+            tileA[permR[halfR]].re[0] = (T(2) * scale) * qR;
+            tileA[permR[halfR]].im[0] = -(T(2) * scale) * qI;
+
+            for (std::size_t r = 1; r < halfR; ++r) {
+                const std::size_t rMir = R - r;
+                const T ar = in[2 * (r * C)], ai = in[2 * (r * C) + 1];
+                const T br = in[2 * (rMir * C)], bi = in[2 * (rMir * C) + 1];
+                const T wr = rowRe[r], wi = rowIm[r];
+                const T er = scale * (ar + br);
+                const T ei = scale * (ai - bi);
+                const T orr = -scale * (ai + bi);
+                const T ori = scale * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                tileA[permR[r]].re[0] = er + tr;
+                tileA[permR[r]].im[0] = ei + ti;
+                tileA[permR[rMir]].re[0] = er - tr;
+                tileA[permR[rMir]].im[0] = -(ei - ti);
+            }
+        }
+
+        // Self-mirroring col C/2 -> tileB lane 0
+        {
+            const std::size_t halfR = R / 2;
+            const T cR = colRe[C / 2], cI = colIm[C / 2];
+            for (std::size_t r = 0; r < halfR; ++r) {
+                const std::size_t rMir = R - 1 - r;
+                const T ar = in[2 * (r * C + C / 2)];
+                const T ai = in[2 * (r * C + C / 2) + 1];
+                const T br = in[2 * (rMir * C + C / 2)];
+                const T bi = in[2 * (rMir * C + C / 2) + 1];
+                const T wr = rowRe[r] * cR - rowIm[r] * cI;
+                const T wi = rowRe[r] * cI + rowIm[r] * cR;
+                const T er = scale * (ar + br);
+                const T ei = scale * (ai - bi);
+                const T orr = -scale * (ai + bi);
+                const T ori = scale * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                tileB[permR[r]].re[0] = er + tr;
+                tileB[permR[r]].im[0] = ei + ti;
+                tileB[permR[rMir]].re[0] = er - tr;
+                tileB[permR[rMir]].im[0] = -(ei - ti);
+            }
+        }
+
+        std::size_t cols[W];
+        cols[0] = 0;
+        for (int l = 1; l < W; ++l) {
+            cols[l] = cATail + static_cast<std::size_t>(l - 1);
+        }
+        fftVecInPlace<T, true>(tileA, R, planR, twR);
+        applyTwiddleCols<T>(tileA, R, C, cols, stepBuf, anchorBuf);
+        storeTransposedTileCols<T>(tileA, out, R, cols);
+
+        fftVecInPlace<T, true>(tileB, R, planR, twR);
+        applyTwiddleInPlace<T>(tileB, R, C, cBTail, stepBuf, anchorBuf);
+        storeTransposedTile<T>(tileB, out, R, cBTail);
+    }
+
+    // Step 2: Direct column FFTs (2*W columns at a time, zero stripBuf)
+    {
+        constexpr std::size_t B = static_cast<std::size_t>(2 * W);
+        for (std::size_t k1Base = 0; k1Base < R; k1Base += B) {
+            for (std::size_t c = 0; c < C; ++c) {
+                const T* __restrict src = out + 2 * (c * R + k1Base);
+                const std::size_t d = permC[c];
+                Vec<T>& v0 = tileA[d];
+                Vec<T>& v1 = tileB[d];
+                for (int l = 0; l < W; ++l) {
+                    v0.re[l] = src[2 * l];
+                    v0.im[l] = src[2 * l + 1];
+                }
+                for (int l = 0; l < W; ++l) {
+                    v1.re[l] = src[2 * (W + l)];
+                    v1.im[l] = src[2 * (W + l) + 1];
+                }
+            }
+            fftVecInPlace<T, true>(tileA, C, planC, twC);
+            fftVecInPlace<T, true>(tileB, C, planC, twC);
+            for (std::size_t k2 = 0; k2 < C; ++k2) {
+                T* __restrict dst = out + 2 * (k2 * R + k1Base);
+                const Vec<T>& v0 = tileA[k2];
+                const Vec<T>& v1 = tileB[k2];
+                for (int l = 0; l < W; ++l) {
+                    dst[2 * l] = v0.re[l];
+                    dst[2 * l + 1] = v0.im[l];
+                }
+                for (int l = 0; l < W; ++l) {
+                    dst[2 * (W + l)] = v1.re[l];
+                    dst[2 * (W + l) + 1] = v1.im[l];
+                }
+            }
+        }
+    }
 }
 
 template <typename T>
@@ -2623,14 +3450,28 @@ void rfftForward(const T* inputRealSequence,
     const T* rfftTw = reinterpret_cast<const T*>(twiddleFactors + halfN);
 
     if (halfN >= kL2BlockedMinN<T> && halfN <= kFourStepMaxN) {
-        constexpr std::size_t kFusedB = (sizeof(T) == 4) ? 16 : 8;
-        rfftForwardFourStepFusedImpl<T, kFusedB>(inputRealSequence, outRaw,
-                                                 scratchRaw, cfftTw, rfftTw,
-                                                 halfN);
+        if (halfN >= kL2StripMinN<T>) {
+            constexpr std::size_t kFusedB = (sizeof(T) == 4) ? 16 : 8;
+            rfftForwardFourStepFusedImpl<T, kFusedB>(
+                inputRealSequence, outRaw, scratchRaw, cfftTw, rfftTw, halfN);
+        } else {
+            rfftForwardFourStepDirectFused<T>(inputRealSequence, outRaw, cfftTw,
+                                              rfftTw, halfN);
+        }
         return;
     }
 
-    // Zero-copy: read real input directly
+    if (halfN >= 16 && halfN < kL2BlockedMinN<T>) {
+        if constexpr (sizeof(T) == 4) {
+            cfftStockham<T, false>(inputRealSequence, outRaw, scratchRaw,
+                                   cfftTw, halfN);
+        } else {
+            cfftL1Iterative<T, false>(inputRealSequence, outRaw, cfftTw, halfN);
+        }
+        rfftForwardUnscramble<T>(outRaw, rfftTw, rfftTw + quarterN, nfft);
+        return;
+    }
+
     cfftCore<T, false>(inputRealSequence, outRaw, cfftTw, halfN, scratchRaw);
     rfftForwardUnscramble<T>(outRaw, rfftTw, rfftTw + quarterN, nfft);
 }
@@ -2640,6 +3481,7 @@ inline void rfftInversePack(const T* inRaw, T* scratchRaw,
                             const T* __restrict twRe, const T* __restrict twIm,
                             std::size_t nfft, T scale) noexcept
 {
+    constexpr std::size_t B = static_cast<std::size_t>(Vec<T>::W);
     const std::size_t halfN = nfft / 2;
     const std::size_t quarterN = nfft / 4;
 
@@ -2652,92 +3494,53 @@ inline void rfftInversePack(const T* inRaw, T* scratchRaw,
         return;
     }
 
+    alignas(16) T ar[B], ai[B], br[B], bi[B], trBuf[B], tiBuf[B];
+    alignas(16) T oLoR[B], oLoI[B], oHiR[B], oHiI[B];
+
     std::size_t idx = 1;
     // Load-before-store per B-element block makes inRaw == scratchRaw safe
-    if constexpr (sizeof(T) == 4) {
-        constexpr std::size_t B = 32;
-        alignas(16) T ar[B], ai[B], br[B], bi[B];
-        alignas(16) T oLoR[B], oLoI[B], oHiR[B], oHiI[B];
+    for (; idx + B <= quarterN; idx += B) {
+        const T* pLo = inRaw + 2 * idx;
+        const T* pHiFwd = inRaw + 2 * (halfN - idx - B + 1);
+        const T* __restrict wr = twRe + idx;
+        const T* __restrict wi = twIm + idx;
 
-        for (; idx + B <= quarterN; idx += B) {
-            const T* pLo = inRaw + 2 * idx;
-            const T* pHi = inRaw + 2 * (halfN - idx);
-            if (idx + 2 * B <= quarterN) {
-                SRFFT_PREFETCH_R(pLo + 2 * B);
-                SRFFT_PREFETCH_R(pHi - 2 * B);
-            }
-            const T* __restrict wr = twRe + idx;
-            const T* __restrict wi = twIm + idx;
-
-            for (std::size_t k = 0; k < B; ++k) {
-                ar[k] = pLo[2 * k];
-                ai[k] = pLo[2 * k + 1];
-            }
-            for (std::size_t k = 0; k < B; ++k) {
-                const std::ptrdiff_t off = -2 * static_cast<std::ptrdiff_t>(k);
-                br[k] = pHi[off];
-                bi[k] = pHi[off + 1];
-            }
-
-            for (std::size_t k = 0; k < B; ++k) {
-                const T er = scale * (ar[k] + br[k]);
-                const T ei = scale * (ai[k] - bi[k]);
-                const T orr = -scale * (ai[k] + bi[k]);
-                const T ori = scale * (ar[k] - br[k]);
-                const T tr = orr * wr[k] - ori * wi[k];
-                const T ti = orr * wi[k] + ori * wr[k];
-                oLoR[k] = er + tr;
-                oLoI[k] = ei + ti;
-                oHiR[k] = er - tr;
-                oHiI[k] = -(ei - ti);
-            }
-
-            T* dLo = scratchRaw + 2 * idx;
-            T* dHi = scratchRaw + 2 * (halfN - idx);
-            for (std::size_t k = 0; k < B; ++k) {
-                dLo[2 * k] = oLoR[k];
-                dLo[2 * k + 1] = oLoI[k];
-            }
-            for (std::size_t k = 0; k < B; ++k) {
-                const std::ptrdiff_t off = -2 * static_cast<std::ptrdiff_t>(k);
-                dHi[off] = oHiR[k];
-                dHi[off + 1] = oHiI[k];
-            }
+        for (std::size_t k = 0; k < B; ++k) {
+            ar[k] = pLo[2 * k];
+            ai[k] = pLo[2 * k + 1];
+            trBuf[k] = pHiFwd[2 * k];
+            tiBuf[k] = pHiFwd[2 * k + 1];
         }
-    } else {
-        for (; idx + 2 <= quarterN; idx += 2) {
-            const T* pLo = inRaw + 2 * idx;
-            const T* pHi = inRaw + 2 * (halfN - idx);
-            T ar[2], ai[2], br[2], bi[2], wr[2], wi[2];
-            T oLoR[2], oLoI[2], oHiR[2], oHiI[2];
-            for (int l = 0; l < 2; ++l) {
-                ar[l] = pLo[2 * l];
-                ai[l] = pLo[2 * l + 1];
-                br[l] = pHi[-2 * l];
-                bi[l] = pHi[-2 * l + 1];
-                wr[l] = twRe[idx + static_cast<std::size_t>(l)];
-                wi[l] = twIm[idx + static_cast<std::size_t>(l)];
-            }
-            for (int l = 0; l < 2; ++l) {
-                const T er = scale * (ar[l] + br[l]);
-                const T ei = scale * (ai[l] - bi[l]);
-                const T orr = -scale * (ai[l] + bi[l]);
-                const T ori = scale * (ar[l] - br[l]);
-                const T tr = orr * wr[l] - ori * wi[l];
-                const T ti = orr * wi[l] + ori * wr[l];
-                oLoR[l] = er + tr;
-                oLoI[l] = ei + ti;
-                oHiR[l] = er - tr;
-                oHiI[l] = -(ei - ti);
-            }
-            T* dLo = scratchRaw + 2 * idx;
-            T* dHi = scratchRaw + 2 * (halfN - idx);
-            for (int l = 0; l < 2; ++l) {
-                dLo[2 * l] = oLoR[l];
-                dLo[2 * l + 1] = oLoI[l];
-                dHi[-2 * l] = oHiR[l];
-                dHi[-2 * l + 1] = oHiI[l];
-            }
+        for (std::size_t k = 0; k < B; ++k) {
+            br[k] = trBuf[B - 1 - k];
+            bi[k] = tiBuf[B - 1 - k];
+        }
+
+        for (std::size_t k = 0; k < B; ++k) {
+            const T er = scale * (ar[k] + br[k]);
+            const T ei = scale * (ai[k] - bi[k]);
+            const T orr = -scale * (ai[k] + bi[k]);
+            const T ori = scale * (ar[k] - br[k]);
+            const T tr = orr * wr[k] - ori * wi[k];
+            const T ti = orr * wi[k] + ori * wr[k];
+            oLoR[k] = er + tr;
+            oLoI[k] = ei + ti;
+            oHiR[k] = er - tr;
+            oHiI[k] = -(ei - ti);
+        }
+
+        for (std::size_t k = 0; k < B; ++k) {
+            trBuf[k] = oHiR[B - 1 - k];
+            tiBuf[k] = oHiI[B - 1 - k];
+        }
+
+        T* dLo = scratchRaw + 2 * idx;
+        T* dHiFwd = scratchRaw + 2 * (halfN - idx - B + 1);
+        for (std::size_t k = 0; k < B; ++k) {
+            dLo[2 * k] = oLoR[k];
+            dLo[2 * k + 1] = oLoI[k];
+            dHiFwd[2 * k] = trBuf[k];
+            dHiFwd[2 * k + 1] = tiBuf[k];
         }
     }
 
@@ -2781,17 +3584,33 @@ void rfftInverse(const std::complex<T>* inputHalfSpectrum,
     const T scale = normalize ? (T(1) / static_cast<T>(nfft)) : T(1);
 
     if (halfN >= kL2BlockedMinN<T> && halfN <= kFourStepMaxN) {
-        constexpr std::size_t kFusedB = (sizeof(T) == 4) ? 16 : 8;
-        rfftInverseFourStepFusedImpl<T, kFusedB>(inRaw, outputRealSequence,
-                                                 scratch1Raw, cfftTw, rfftTw,
-                                                 halfN, scale);
+        if (halfN >= kL2StripMinN<T>) {
+            constexpr std::size_t kFusedB = (sizeof(T) == 4) ? 16 : 8;
+            rfftInverseFourStepFusedImpl<T, kFusedB>(inRaw, outputRealSequence,
+                                                     scratch1Raw, cfftTw,
+                                                     rfftTw, halfN, scale);
+        } else {
+            rfftInverseFourStepDirectFused<T>(inRaw, outputRealSequence, cfftTw,
+                                              rfftTw, halfN, scale);
+        }
+        return;
+    }
+
+    if (halfN >= 16 && halfN < kL2BlockedMinN<T>) {
+        rfftInversePack<T>(inRaw, scratch0Raw, rfftTw, rfftTw + quarterN, nfft,
+                           scale);
+        if constexpr (sizeof(T) == 4) {
+            cfftStockham<T, true>(scratch0Raw, outputRealSequence, scratch1Raw,
+                                  cfftTw, halfN);
+        } else {
+            cfftL1Iterative<T, true>(scratch0Raw, outputRealSequence, cfftTw,
+                                     halfN);
+        }
         return;
     }
 
     rfftInversePack<T>(inRaw, scratch0Raw, rfftTw, rfftTw + quarterN, nfft,
                        scale);
-
-    // Zero-copy: write inverse CFFT directly into real output buffer
     cfftCore<T, true>(scratch0Raw, outputRealSequence, cfftTw, halfN,
                       scratch1Raw);
 }
