@@ -279,40 +279,31 @@ void populateCfftTwiddles(std::complex<T>* twiddleFactors, std::size_t nfft,
         off += populateRadixPlanTwiddles<T>(tw + off, C, inverseTransform);
 
         const double twoPiOverN = sign * 2.0 * kPi / static_cast<double>(nfft);
-        constexpr int W = kSimdWidth<T>;
         constexpr std::size_t anchorStep = kAnchorStep<T>;
 
-        // Store per-column step W_N^c in SoA-W blocks (re[W], im[W]) so Step 1
-        // loads it directly into Vec<T> registers with zero shuffles.
-        T* stepBuf = tw + off;
-        for (std::size_t c0 = 0; c0 < C; c0 += static_cast<std::size_t>(W)) {
-            T* blk = stepBuf + 2 * c0;
-            for (int l = 0; l < W; ++l) {
-                const double ang =
-                    twoPiOverN * static_cast<double>(c0 + static_cast<std::size_t>(l));
-                blk[l] = static_cast<T>(std::cos(ang));
-                blk[W + l] = static_cast<T>(std::sin(ang));
-            }
+        // Store per-column step W_N^c as flat SoA (stepRe[0..C-1], stepIm[0..C-1])
+        // so both aligned and +1-shifted Four-Step strips do contiguous SIMD loads.
+        T* stepRe = tw + off;
+        T* stepIm = stepRe + C;
+        for (std::size_t c = 0; c < C; ++c) {
+            const double ang = twoPiOverN * static_cast<double>(c);
+            stepRe[c] = static_cast<T>(std::cos(ang));
+            stepIm[c] = static_cast<T>(std::sin(ang));
         }
 
-        // Store anchor rows k1 = anchorStep, 2*anchorStep, ... in SoA-W blocks
-        // to bound recurrence drift to < 1 ULP while using pure native-T SIMD.
-        T* anchorBuf = stepBuf + 2 * C;
+        // Store anchor rows k1 = anchorStep, 2*anchorStep, ... as flat SoA
+        T* anchorBuf = stepIm + C;
         const std::size_t numAnchors =
             (R > anchorStep) ? (R / anchorStep - 1) : 0;
         for (std::size_t a = 0; a < numAnchors; ++a) {
             const std::size_t k1 = (a + 1) * anchorStep;
-            T* row = anchorBuf + a * (2 * C);
-            for (std::size_t c0 = 0; c0 < C;
-                 c0 += static_cast<std::size_t>(W)) {
-                T* blk = row + 2 * c0;
-                for (int l = 0; l < W; ++l) {
-                    const std::size_t idx =
-                        (k1 * (c0 + static_cast<std::size_t>(l))) & (nfft - 1);
-                    const double ang = twoPiOverN * static_cast<double>(idx);
-                    blk[l] = static_cast<T>(std::cos(ang));
-                    blk[W + l] = static_cast<T>(std::sin(ang));
-                }
+            T* aRe = anchorBuf + a * (2 * C);
+            T* aIm = aRe + C;
+            for (std::size_t c = 0; c < C; ++c) {
+                const std::size_t idx = (k1 * c) & (nfft - 1);
+                const double ang = twoPiOverN * static_cast<double>(idx);
+                aRe[c] = static_cast<T>(std::cos(ang));
+                aIm[c] = static_cast<T>(std::sin(ang));
             }
         }
         return;
@@ -327,10 +318,19 @@ void populateCfftTwiddles(std::complex<T>* twiddleFactors, std::size_t nfft,
     }
 }
 
+// Minimum inner CFFT size M = nfft/2 at which L2-blocked fused Four-Step is used.
+template <typename T>
+constexpr std::size_t kL2BlockedMinN = (sizeof(T) == 4) ? 32768 : 16384;
+
 // Populates opaque RFFT twiddles for real FFT size nfft = 2 * M:
 //   [0 .. M-1]          : internal CFFT twiddle table for size M
-//   [M .. M + M/2 - 1]  : SoA unscramble/pack twiddles W_{nfft}^k (k=0..Q-1)
-//                         stored as twRe[0..Q-1] followed by twIm[0..Q-1]
+//   [M .. M + ...]      :
+//     - For large fused Four-Step (kL2BlockedMinN <= M <= kFourStepMaxN):
+//         Factorized 2D RFFT twiddles (<= 1024 entries = <= 8 KiB in L1D):
+//           Forward : twRow = W_{2C}^{k2} (C entries), twCol = W_{2M}^{k1} (R entries)
+//           Backward: twRow = W_{2R}^{r}  (R entries), twCol = W_{2M}^{c}  (C entries)
+//     - Otherwise:
+//         Flat SoA unscramble/pack twiddles W_{nfft}^k (k=0..Q-1)
 template <typename T>
 void populateRfftTwiddles(std::complex<T>* twiddleFactors,
                           const std::size_t nfft,
@@ -346,10 +346,39 @@ void populateRfftTwiddles(std::complex<T>* twiddleFactors,
     }
 
     T* rfftTw = reinterpret_cast<T*>(twiddleFactors + halfN);
+    const double sign = inverseTransform ? 1.0 : -1.0;
+
+    if (halfN >= kL2BlockedMinN<T> && halfN <= kFourStepMaxN) {
+        std::size_t R = 0;
+        std::size_t C = 0;
+        chooseFourStepFactors(halfN, R, C);
+        const std::size_t numRows = inverseTransform ? R : C;
+        const std::size_t numCols = inverseTransform ? C : R;
+
+        T* rowRe = rfftTw;
+        T* rowIm = rowRe + numRows;
+        T* colRe = rowIm + numRows;
+        T* colIm = colRe + numCols;
+
+        const double dRow = sign * kPi / static_cast<double>(numRows);
+        for (std::size_t r = 0; r < numRows; ++r) {
+            const double ang = dRow * static_cast<double>(r);
+            rowRe[r] = static_cast<T>(std::cos(ang));
+            rowIm[r] = static_cast<T>(std::sin(ang));
+        }
+
+        const double dCol = sign * 2.0 * kPi / static_cast<double>(nfft);
+        for (std::size_t c = 0; c < numCols; ++c) {
+            const double ang = dCol * static_cast<double>(c);
+            colRe[c] = static_cast<T>(std::cos(ang));
+            colIm[c] = static_cast<T>(std::sin(ang));
+        }
+        return;
+    }
+
     T* twRe = rfftTw;
     T* twIm = rfftTw + quarterN;
 
-    const double sign = inverseTransform ? 1.0 : -1.0;
     const double dTheta = sign * 2.0 * kPi / static_cast<double>(nfft);
     const double stepR = std::cos(dTheta);
     const double stepI = std::sin(dTheta);
@@ -1267,11 +1296,12 @@ inline void applyTwiddleInPlace(Vec<T>* __restrict tile, std::size_t R,
     constexpr int W = Vec<T>::W;
     constexpr std::size_t anchorStep = kAnchorStep<T>;
 
+    const T* __restrict stepRe = stepBuf;
+    const T* __restrict stepIm = stepBuf + C;
     Vec<T> stepW;
-    const T* __restrict sBlk = stepBuf + 2 * c0;
     for (int l = 0; l < W; ++l) {
-        stepW.re[l] = sBlk[l];
-        stepW.im[l] = sBlk[W + l];
+        stepW.re[l] = stepRe[c0 + static_cast<std::size_t>(l)];
+        stepW.im[l] = stepIm[c0 + static_cast<std::size_t>(l)];
     }
 
     // First segment: k1 == 0 has W == 1 (skip), apply k1 = 1 .. anchorStep - 1
@@ -1280,13 +1310,68 @@ inline void applyTwiddleInPlace(Vec<T>* __restrict tile, std::size_t R,
     for (std::size_t segStart = anchorStep; segStart < R;
          segStart += anchorStep) {
         const std::size_t aIdx = segStart / anchorStep - 1;
-        const T* __restrict aBlk = anchorBuf + aIdx * (2 * C) + 2 * c0;
+        const T* __restrict aRe = anchorBuf + aIdx * (2 * C);
+        const T* __restrict aIm = aRe + C;
         Vec<T> initW;
         for (int l = 0; l < W; ++l) {
-            initW.re[l] = aBlk[l];
-            initW.im[l] = aBlk[W + l];
+            initW.re[l] = aRe[c0 + static_cast<std::size_t>(l)];
+            initW.im[l] = aIm[c0 + static_cast<std::size_t>(l)];
         }
         applyTwiddleSeg<T>(tile + segStart, anchorStep, initW, stepW);
+    }
+}
+
+template <typename T>
+inline void applyTwiddleCols(Vec<T>* __restrict tile, std::size_t R,
+                             std::size_t C, const std::size_t* cols,
+                             const T* __restrict stepBuf,
+                             const T* __restrict anchorBuf) noexcept
+{
+    constexpr int W = Vec<T>::W;
+    constexpr std::size_t anchorStep = kAnchorStep<T>;
+
+    const T* __restrict stepRe = stepBuf;
+    const T* __restrict stepIm = stepBuf + C;
+    Vec<T> stepW;
+    for (int l = 0; l < W; ++l) {
+        stepW.re[l] = stepRe[cols[l]];
+        stepW.im[l] = stepIm[cols[l]];
+    }
+
+    applyTwiddleSeg<T>(tile + 1, anchorStep - 1, stepW, stepW);
+
+    for (std::size_t segStart = anchorStep; segStart < R;
+         segStart += anchorStep) {
+        const std::size_t aIdx = segStart / anchorStep - 1;
+        const T* __restrict aRe = anchorBuf + aIdx * (2 * C);
+        const T* __restrict aIm = aRe + C;
+        Vec<T> initW;
+        for (int l = 0; l < W; ++l) {
+            initW.re[l] = aRe[cols[l]];
+            initW.im[l] = aIm[cols[l]];
+        }
+        applyTwiddleSeg<T>(tile + segStart, anchorStep, initW, stepW);
+    }
+}
+
+template <typename T>
+inline void storeTransposedTileCols(const Vec<T>* __restrict tile,
+                                    T* __restrict out, std::size_t R,
+                                    const std::size_t* cols) noexcept
+{
+    constexpr int W = Vec<T>::W;
+    for (int l = 0; l < W; ++l) {
+        T* __restrict dst = out + 2 * (cols[l] * R);
+        for (std::size_t k1 = 0; k1 < R; k1 += 4) {
+            dst[2 * k1 + 0] = tile[k1 + 0].re[l];
+            dst[2 * k1 + 1] = tile[k1 + 0].im[l];
+            dst[2 * k1 + 2] = tile[k1 + 1].re[l];
+            dst[2 * k1 + 3] = tile[k1 + 1].im[l];
+            dst[2 * k1 + 4] = tile[k1 + 2].re[l];
+            dst[2 * k1 + 5] = tile[k1 + 2].im[l];
+            dst[2 * k1 + 6] = tile[k1 + 3].re[l];
+            dst[2 * k1 + 7] = tile[k1 + 3].im[l];
+        }
     }
 }
 
@@ -1806,9 +1891,7 @@ void cfftCore(const T* __restrict in, T* __restrict out,
     if (nfft <= kFourStepMaxN) {
         // Use L2 strip blocking only once the array approaches/exceeds L2
         // (>= 256 KiB); smaller Four-Step transforms stay faster directly in L1/L2.
-        constexpr std::size_t kL2BlockedMinN =
-            (sizeof(T) == 4) ? 32768 : 16384;
-        if (scratch != nullptr && nfft >= kL2BlockedMinN) {
+        if (scratch != nullptr && nfft >= kL2BlockedMinN<T>) {
             cfftFourStepL2Blocked<T, F>(in, out, scratch, tw, nfft);
         } else {
             cfftFourStep<T, F>(in, out, tw, nfft);
@@ -1967,6 +2050,564 @@ inline void rfftForwardUnscramble(T* __restrict outRaw,
     outRaw[2 * quarterN + 1] = -outRaw[2 * quarterN + 1];
 }
 
+// =============================================================================
+// Fused Four-Step RFFT Forward (Step 2 + Unscramble) & Inverse (Pack + Step 1)
+// Eliminates the separate 4 MiB DRAM unscramble/pack pass and replaces the
+// 1 MiB RFFT twiddle table read with an 8 KiB L1-resident factorized table.
+// =============================================================================
+
+template <typename T, std::size_t B>
+void rfftForwardFourStepFusedImpl(const T* __restrict in, T* __restrict out,
+                                  T* __restrict stripBuf,
+                                  const T* __restrict cfftTw,
+                                  const T* __restrict rfftTw,
+                                  std::size_t halfN) noexcept
+{
+    constexpr int W = Vec<T>::W;
+
+    std::size_t R = 0;
+    std::size_t C = 0;
+    chooseFourStepFactors(halfN, R, C);
+
+    const RadixPlan planR = makeRadixPlan(R);
+    const RadixPlan planC = makeRadixPlan(C);
+
+    const std::size_t twRSize =
+        2 * (R - static_cast<std::size_t>(planR.radices[0]));
+    const std::size_t twCSize =
+        2 * (C - static_cast<std::size_t>(planC.radices[0]));
+    const T* __restrict twR = cfftTw;
+    const T* __restrict twC = cfftTw + twRSize;
+    const T* __restrict stepBuf = cfftTw + twRSize + twCSize;
+    const T* __restrict anchorBuf = stepBuf + 2 * C;
+
+    const T* __restrict rowRe = rfftTw;
+    const T* __restrict rowIm = rowRe + C;
+    const T* __restrict colRe = rowIm + C;
+    const T* __restrict colIm = colRe + R;
+
+    std::uint16_t permR[kFourStepMaxSubN];
+    std::uint16_t permC[kFourStepMaxSubN];
+    buildDigitRevPerm(planR, R, permR);
+    if (C == R) {
+        for (std::size_t i = 0; i < R; ++i) {
+            permC[i] = permR[i];
+        }
+    } else {
+        buildDigitRevPerm(planC, C, permC);
+    }
+
+    alignas(64) Vec<T> tile[kFourStepMaxSubN];
+
+    // Step 1: identical L2-blocked column FFTs (in -> out)
+    constexpr std::size_t kStep1B = (sizeof(T) == 4) ? 32 : 16;
+    fourStep1L2Strip<T, false, kStep1B>(in, out, stripBuf, tile, R, C, planR,
+                                        permR, twR, stepBuf, anchorBuf);
+
+    // Step 2: paired mirror strips (stripA + stripB = 2 * B * C complex)
+    // with RFFT unscramble fused directly into the scatter back to `out`.
+    T* __restrict stripA = stripBuf;
+    T* __restrict stripB = stripBuf + 2 * B * C;
+
+    auto fftStripInPlace = [&](T* __restrict strip) noexcept {
+        for (std::size_t bOff = 0; bOff < B;
+             bOff += static_cast<std::size_t>(W)) {
+            for (std::size_t c = 0; c < C; ++c) {
+                const T* __restrict src = strip + c * (2 * B) + 2 * bOff;
+                Vec<T>& v = tile[permC[c]];
+                for (int l = 0; l < W; ++l) {
+                    v.re[l] = src[2 * l];
+                    v.im[l] = src[2 * l + 1];
+                }
+            }
+            fftVecInPlace<T, false>(tile, C, planC, twC);
+            for (std::size_t k2 = 0; k2 < C; ++k2) {
+                T* __restrict dst = strip + k2 * (2 * B) + 2 * bOff;
+                const Vec<T>& v = tile[k2];
+                for (int l = 0; l < W; ++l) {
+                    dst[2 * l] = v.re[l];
+                    dst[2 * l + 1] = v.im[l];
+                }
+            }
+        }
+    };
+
+    const std::size_t numPairs = R / (2 * B);
+    alignas(16) T rowOutA[2 * B];
+    alignas(16) T rowOutB[2 * B];
+
+    // Bulk mirror pairs: kA = [1 + p*B .. (p+1)*B], kB = [R - (p+1)*B .. R - p*B - 1]
+    for (std::size_t p = 0; p + 1 < numPairs; ++p) {
+        const std::size_t kA = 1 + p * B;
+        const std::size_t kB = R - (p + 1) * B;
+
+        for (std::size_t c = 0; c < C; ++c) {
+            if (c + kPrefetchRows < C) {
+                prefetchComplexRow<T, B, false>(
+                    out + 2 * ((c + kPrefetchRows) * R + kA));
+            }
+            copyComplexRow<T, B>(stripA + c * (2 * B),
+                                 out + 2 * (c * R + kA));
+        }
+        fftStripInPlace(stripA);
+
+        for (std::size_t c = 0; c < C; ++c) {
+            if (c + kPrefetchRows < C) {
+                prefetchComplexRow<T, B, false>(
+                    out + 2 * ((c + kPrefetchRows) * R + kB));
+            }
+            copyComplexRow<T, B>(stripB + c * (2 * B),
+                                 out + 2 * (c * R + kB));
+        }
+        fftStripInPlace(stripB);
+
+        // Fused unscramble + scatter for all rows k2 = 0 .. C - 1
+        alignas(16) T ar[B], ai[B], br[B], bi[B];
+        alignas(16) T oAr[B], oAi[B], oBr[B], oBi[B];
+        const T* __restrict cReA = colRe + kA;
+        const T* __restrict cImA = colIm + kA;
+
+        for (std::size_t k2 = 0; k2 < C; ++k2) {
+            const std::size_t k2Mir = C - 1 - k2;
+            if (k2 + kPrefetchRows < C) {
+                prefetchComplexRow<T, B, true>(
+                    out + 2 * ((k2 + kPrefetchRows) * R + kA));
+            }
+            if (k2Mir >= kPrefetchRows) {
+                prefetchComplexRow<T, B, true>(
+                    out + 2 * ((k2Mir - kPrefetchRows) * R + kB));
+            }
+
+            const T* __restrict sA = stripA + k2 * (2 * B);
+            const T* __restrict sB = stripB + k2Mir * (2 * B);
+            for (std::size_t u = 0; u < B; ++u) {
+                ar[u] = sA[2 * u];
+                ai[u] = sA[2 * u + 1];
+            }
+            for (std::size_t u = 0; u < B; ++u) {
+                const std::size_t uMir = B - 1 - u;
+                br[u] = sB[2 * uMir];
+                bi[u] = sB[2 * uMir + 1];
+            }
+
+            const T wrRow = rowRe[k2];
+            const T wiRow = rowIm[k2];
+            for (std::size_t u = 0; u < B; ++u) {
+                const T wr = wrRow * cReA[u] - wiRow * cImA[u];
+                const T wi = wrRow * cImA[u] + wiRow * cReA[u];
+                const T er = T(0.5) * (ar[u] + br[u]);
+                const T ei = T(0.5) * (ai[u] - bi[u]);
+                const T orr = T(0.5) * (ai[u] + bi[u]);
+                const T ori = T(-0.5) * (ar[u] - br[u]);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                oAr[u] = er + tr;
+                oAi[u] = ei + ti;
+                oBr[u] = er - tr;
+                oBi[u] = -(ei - ti);
+            }
+
+            for (std::size_t u = 0; u < B; ++u) {
+                rowOutA[2 * u] = oAr[u];
+                rowOutA[2 * u + 1] = oAi[u];
+            }
+            for (std::size_t u = 0; u < B; ++u) {
+                const std::size_t uMir = B - 1 - u;
+                rowOutB[2 * uMir] = oBr[u];
+                rowOutB[2 * uMir + 1] = oBi[u];
+            }
+            copyComplexRow<T, B>(out + 2 * (k2 * R + kA), rowOutA);
+            copyComplexRow<T, B>(out + 2 * (k2Mir * R + kB), rowOutB);
+        }
+    }
+
+    // Final pair:
+    //   stripA: slot 0 = col 0,       slots 1..B-1 = cols [R/2 - B + 1 .. R/2 - 1]
+    //   stripB: slot 0 = col R/2,     slots 1..B-1 = cols [R/2 + 1 .. R/2 + B - 1]
+    {
+        const std::size_t kATail = R / 2 - B + 1;
+        const std::size_t kBTail = R / 2;
+
+        for (std::size_t c = 0; c < C; ++c) {
+            T* __restrict dA = stripA + c * (2 * B);
+            const T* __restrict src0 = out + 2 * (c * R);
+            dA[0] = src0[0];
+            dA[1] = src0[1];
+            std::memcpy(dA + 2, out + 2 * (c * R + kATail),
+                        2 * (B - 1) * sizeof(T));
+        }
+        fftStripInPlace(stripA);
+
+        for (std::size_t c = 0; c < C; ++c) {
+            copyComplexRow<T, B>(stripB + c * (2 * B),
+                                 out + 2 * (c * R + kBTail));
+        }
+        fftStripInPlace(stripB);
+
+        // Unscramble paired slots u = 1 .. B - 1 across all k2 = 0 .. C - 1
+        for (std::size_t k2 = 0; k2 < C; ++k2) {
+            const std::size_t k2Mir = C - 1 - k2;
+            const T* __restrict sA = stripA + k2 * (2 * B);
+            const T* __restrict sB = stripB + k2Mir * (2 * B);
+            T* __restrict dA = out + 2 * (k2 * R + kATail);
+            T* __restrict dB = out + 2 * (k2Mir * R + R / 2 + 1);
+
+            const T wrRow = rowRe[k2];
+            const T wiRow = rowIm[k2];
+            for (std::size_t u = 1; u < B; ++u) {
+                const std::size_t colIdx = kATail + (u - 1);
+                const std::size_t uMir = B - u;
+                const T ar = sA[2 * u], ai = sA[2 * u + 1];
+                const T br = sB[2 * uMir], bi = sB[2 * uMir + 1];
+                const T wr = wrRow * colRe[colIdx] - wiRow * colIm[colIdx];
+                const T wi = wrRow * colIm[colIdx] + wiRow * colRe[colIdx];
+                const T er = T(0.5) * (ar + br);
+                const T ei = T(0.5) * (ai - bi);
+                const T orr = T(0.5) * (ai + bi);
+                const T ori = T(-0.5) * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                dA[2 * (u - 1)] = er + tr;
+                dA[2 * (u - 1) + 1] = ei + ti;
+                dB[2 * (uMir - 1)] = er - tr;
+                dB[2 * (uMir - 1) + 1] = -(ei - ti);
+            }
+        }
+
+        // Self-mirroring col 0 (stripA slot 0)
+        {
+            const T dcR = stripA[0], dcI = stripA[1];
+            out[0] = dcR + dcI;
+            out[1] = T(0);
+            out[2 * halfN] = dcR - dcI;
+            out[2 * halfN + 1] = T(0);
+
+            const std::size_t halfC = C / 2;
+            out[2 * (halfC * R)] = stripA[halfC * (2 * B)];
+            out[2 * (halfC * R) + 1] = -stripA[halfC * (2 * B) + 1];
+
+            for (std::size_t k2 = 1; k2 < halfC; ++k2) {
+                const std::size_t k2Mir = C - k2;
+                const T ar = stripA[k2 * (2 * B)];
+                const T ai = stripA[k2 * (2 * B) + 1];
+                const T br = stripA[k2Mir * (2 * B)];
+                const T bi = stripA[k2Mir * (2 * B) + 1];
+                const T wr = rowRe[k2], wi = rowIm[k2];
+                const T er = T(0.5) * (ar + br);
+                const T ei = T(0.5) * (ai - bi);
+                const T orr = T(0.5) * (ai + bi);
+                const T ori = T(-0.5) * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                out[2 * (k2 * R)] = er + tr;
+                out[2 * (k2 * R) + 1] = ei + ti;
+                out[2 * (k2Mir * R)] = er - tr;
+                out[2 * (k2Mir * R) + 1] = -(ei - ti);
+            }
+        }
+
+        // Self-mirroring col R/2 (stripB slot 0)
+        {
+            const std::size_t halfC = C / 2;
+            const T cR = colRe[R / 2], cI = colIm[R / 2];
+            for (std::size_t k2 = 0; k2 < halfC; ++k2) {
+                const std::size_t k2Mir = C - 1 - k2;
+                const T ar = stripB[k2 * (2 * B)];
+                const T ai = stripB[k2 * (2 * B) + 1];
+                const T br = stripB[k2Mir * (2 * B)];
+                const T bi = stripB[k2Mir * (2 * B) + 1];
+                const T wr = rowRe[k2] * cR - rowIm[k2] * cI;
+                const T wi = rowRe[k2] * cI + rowIm[k2] * cR;
+                const T er = T(0.5) * (ar + br);
+                const T ei = T(0.5) * (ai - bi);
+                const T orr = T(0.5) * (ai + bi);
+                const T ori = T(-0.5) * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                out[2 * (k2 * R + R / 2)] = er + tr;
+                out[2 * (k2 * R + R / 2) + 1] = ei + ti;
+                out[2 * (k2Mir * R + R / 2)] = er - tr;
+                out[2 * (k2Mir * R + R / 2) + 1] = -(ei - ti);
+            }
+        }
+    }
+}
+
+template <typename T, std::size_t B>
+void rfftInverseFourStepFusedImpl(const T* __restrict in, T* __restrict out,
+                                  T* __restrict stripBuf,
+                                  const T* __restrict cfftTw,
+                                  const T* __restrict rfftTw, std::size_t halfN,
+                                  T scale) noexcept
+{
+    constexpr int W = Vec<T>::W;
+
+    std::size_t R = 0;
+    std::size_t C = 0;
+    chooseFourStepFactors(halfN, R, C);
+
+    const RadixPlan planR = makeRadixPlan(R);
+    const RadixPlan planC = makeRadixPlan(C);
+
+    const std::size_t twRSize =
+        2 * (R - static_cast<std::size_t>(planR.radices[0]));
+    const std::size_t twCSize =
+        2 * (C - static_cast<std::size_t>(planC.radices[0]));
+    const T* __restrict twR = cfftTw;
+    const T* __restrict twC = cfftTw + twRSize;
+    const T* __restrict stepBuf = cfftTw + twRSize + twCSize;
+    const T* __restrict anchorBuf = stepBuf + 2 * C;
+
+    const T* __restrict rowRe = rfftTw;
+    const T* __restrict rowIm = rowRe + R;
+    const T* __restrict colRe = rowIm + R;
+    const T* __restrict colIm = colRe + C;
+
+    std::uint16_t permR[kFourStepMaxSubN];
+    std::uint16_t permC[kFourStepMaxSubN];
+    buildDigitRevPerm(planR, R, permR);
+    if (C == R) {
+        for (std::size_t i = 0; i < R; ++i) {
+            permC[i] = permR[i];
+        }
+    } else {
+        buildDigitRevPerm(planC, C, permC);
+    }
+
+    alignas(64) Vec<T> tile[kFourStepMaxSubN];
+
+    // Step 1: paired mirror strips with RFFT pack (+ optional 1/N scale)
+    // fused directly into the gather from `in` -> L2 `stripA`/`stripB`.
+    T* __restrict stripA = stripBuf;
+    T* __restrict stripB = stripBuf + 2 * B * R;
+
+    auto processContiguousStrip = [&](const T* __restrict strip,
+                                      std::size_t cStart) noexcept {
+        for (std::size_t bOff = 0; bOff < B;
+             bOff += static_cast<std::size_t>(W)) {
+            for (std::size_t r = 0; r < R; ++r) {
+                const T* __restrict src = strip + r * (2 * B) + 2 * bOff;
+                Vec<T>& v = tile[permR[r]];
+                for (int l = 0; l < W; ++l) {
+                    v.re[l] = src[2 * l];
+                    v.im[l] = src[2 * l + 1];
+                }
+            }
+            fftVecInPlace<T, true>(tile, R, planR, twR);
+            applyTwiddleInPlace<T>(tile, R, C, cStart + bOff, stepBuf,
+                                   anchorBuf);
+            storeTransposedTile<T>(tile, out, R, cStart + bOff);
+        }
+    };
+
+    const std::size_t numPairs = C / (2 * B);
+
+    // Bulk mirror pairs: cA = [1 + p*B .. (p+1)*B], cB = [C - (p+1)*B .. C - p*B - 1]
+    for (std::size_t p = 0; p + 1 < numPairs; ++p) {
+        const std::size_t cA = 1 + p * B;
+        const std::size_t cB = C - (p + 1) * B;
+
+        alignas(16) T ar[B], ai[B], br[B], bi[B];
+        alignas(16) T oAr[B], oAi[B], oBr[B], oBi[B];
+        const T* __restrict cReA = colRe + cA;
+        const T* __restrict cImA = colIm + cA;
+
+        for (std::size_t r = 0; r < R; ++r) {
+            const std::size_t rMir = R - 1 - r;
+            if (r + kPrefetchRows < R) {
+                prefetchComplexRow<T, B, false>(
+                    in + 2 * ((r + kPrefetchRows) * C + cA));
+            }
+            if (rMir >= kPrefetchRows) {
+                prefetchComplexRow<T, B, false>(
+                    in + 2 * ((rMir - kPrefetchRows) * C + cB));
+            }
+
+            const T* __restrict pA = in + 2 * (r * C + cA);
+            const T* __restrict pB = in + 2 * (rMir * C + cB);
+            for (std::size_t u = 0; u < B; ++u) {
+                ar[u] = pA[2 * u];
+                ai[u] = pA[2 * u + 1];
+            }
+            for (std::size_t u = 0; u < B; ++u) {
+                const std::size_t uMir = B - 1 - u;
+                br[u] = pB[2 * uMir];
+                bi[u] = pB[2 * uMir + 1];
+            }
+
+            const T wrRow = rowRe[r];
+            const T wiRow = rowIm[r];
+            for (std::size_t u = 0; u < B; ++u) {
+                const T wr = wrRow * cReA[u] - wiRow * cImA[u];
+                const T wi = wrRow * cImA[u] + wiRow * cReA[u];
+                const T er = scale * (ar[u] + br[u]);
+                const T ei = scale * (ai[u] - bi[u]);
+                const T orr = -scale * (ai[u] + bi[u]);
+                const T ori = scale * (ar[u] - br[u]);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                oAr[u] = er + tr;
+                oAi[u] = ei + ti;
+                oBr[u] = er - tr;
+                oBi[u] = -(ei - ti);
+            }
+
+            T* __restrict dA = stripA + r * (2 * B);
+            T* __restrict dB = stripB + rMir * (2 * B);
+            for (std::size_t u = 0; u < B; ++u) {
+                dA[2 * u] = oAr[u];
+                dA[2 * u + 1] = oAi[u];
+            }
+            for (std::size_t u = 0; u < B; ++u) {
+                const std::size_t uMir = B - 1 - u;
+                dB[2 * uMir] = oBr[u];
+                dB[2 * uMir + 1] = oBi[u];
+            }
+        }
+
+        processContiguousStrip(stripA, cA);
+        processContiguousStrip(stripB, cB);
+    }
+
+    // Final pair:
+    //   stripA: slot 0 = col 0,       slots 1..B-1 = cols [C/2 - B + 1 .. C/2 - 1]
+    //   stripB: slot 0 = col C/2,     slots 1..B-1 = cols [C/2 + 1 .. C/2 + B - 1]
+    {
+        const std::size_t cATail = C / 2 - B + 1;
+        const std::size_t cBTail = C / 2;
+
+        // Pack paired slots u = 1 .. B - 1 across all rows r = 0 .. R - 1
+        for (std::size_t r = 0; r < R; ++r) {
+            const std::size_t rMir = R - 1 - r;
+            const T* __restrict pA = in + 2 * (r * C + cATail);
+            const T* __restrict pB = in + 2 * (rMir * C + C / 2 + 1);
+            T* __restrict dA = stripA + r * (2 * B);
+            T* __restrict dB = stripB + rMir * (2 * B);
+
+            const T wrRow = rowRe[r];
+            const T wiRow = rowIm[r];
+            for (std::size_t u = 1; u < B; ++u) {
+                const std::size_t colIdx = cATail + (u - 1);
+                const std::size_t uMir = B - u;
+                const T ar = pA[2 * (u - 1)], ai = pA[2 * (u - 1) + 1];
+                const T br = pB[2 * (uMir - 1)], bi = pB[2 * (uMir - 1) + 1];
+                const T wr = wrRow * colRe[colIdx] - wiRow * colIm[colIdx];
+                const T wi = wrRow * colIm[colIdx] + wiRow * colRe[colIdx];
+                const T er = scale * (ar + br);
+                const T ei = scale * (ai - bi);
+                const T orr = -scale * (ai + bi);
+                const T ori = scale * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                dA[2 * u] = er + tr;
+                dA[2 * u + 1] = ei + ti;
+                dB[2 * uMir] = er - tr;
+                dB[2 * uMir + 1] = -(ei - ti);
+            }
+        }
+
+        // Self-mirroring col 0 -> stripA slot 0
+        {
+            const T dc = in[0];
+            const T nyq = in[2 * halfN];
+            stripA[0] = scale * (dc + nyq);
+            stripA[1] = scale * (dc - nyq);
+
+            const std::size_t halfR = R / 2;
+            const T qR = in[2 * (halfR * C)];
+            const T qI = in[2 * (halfR * C) + 1];
+            stripA[halfR * (2 * B)] = (T(2) * scale) * qR;
+            stripA[halfR * (2 * B) + 1] = -(T(2) * scale) * qI;
+
+            for (std::size_t r = 1; r < halfR; ++r) {
+                const std::size_t rMir = R - r;
+                const T ar = in[2 * (r * C)], ai = in[2 * (r * C) + 1];
+                const T br = in[2 * (rMir * C)], bi = in[2 * (rMir * C) + 1];
+                const T wr = rowRe[r], wi = rowIm[r];
+                const T er = scale * (ar + br);
+                const T ei = scale * (ai - bi);
+                const T orr = -scale * (ai + bi);
+                const T ori = scale * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                stripA[r * (2 * B)] = er + tr;
+                stripA[r * (2 * B) + 1] = ei + ti;
+                stripA[rMir * (2 * B)] = er - tr;
+                stripA[rMir * (2 * B) + 1] = -(ei - ti);
+            }
+        }
+
+        // Self-mirroring col C/2 -> stripB slot 0
+        {
+            const std::size_t halfR = R / 2;
+            const T cR = colRe[C / 2], cI = colIm[C / 2];
+            for (std::size_t r = 0; r < halfR; ++r) {
+                const std::size_t rMir = R - 1 - r;
+                const T ar = in[2 * (r * C + C / 2)];
+                const T ai = in[2 * (r * C + C / 2) + 1];
+                const T br = in[2 * (rMir * C + C / 2)];
+                const T bi = in[2 * (rMir * C + C / 2) + 1];
+                const T wr = rowRe[r] * cR - rowIm[r] * cI;
+                const T wi = rowRe[r] * cI + rowIm[r] * cR;
+                const T er = scale * (ar + br);
+                const T ei = scale * (ai - bi);
+                const T orr = -scale * (ai + bi);
+                const T ori = scale * (ar - br);
+                const T tr = orr * wr - ori * wi;
+                const T ti = orr * wi + ori * wr;
+                stripB[r * (2 * B)] = er + tr;
+                stripB[r * (2 * B) + 1] = ei + ti;
+                stripB[rMir * (2 * B)] = er - tr;
+                stripB[rMir * (2 * B) + 1] = -(ei - ti);
+            }
+        }
+
+        // Process stripA: bOff == 0 has col 0 + cols [cATail .. cATail + W - 2]
+        {
+            std::size_t cols[W];
+            cols[0] = 0;
+            for (int l = 1; l < W; ++l) {
+                cols[l] = cATail + static_cast<std::size_t>(l - 1);
+            }
+            for (std::size_t r = 0; r < R; ++r) {
+                const T* __restrict src = stripA + r * (2 * B);
+                Vec<T>& v = tile[permR[r]];
+                for (int l = 0; l < W; ++l) {
+                    v.re[l] = src[2 * l];
+                    v.im[l] = src[2 * l + 1];
+                }
+            }
+            fftVecInPlace<T, true>(tile, R, planR, twR);
+            applyTwiddleCols<T>(tile, R, C, cols, stepBuf, anchorBuf);
+            storeTransposedTileCols<T>(tile, out, R, cols);
+
+            for (std::size_t bOff = static_cast<std::size_t>(W); bOff < B;
+                 bOff += static_cast<std::size_t>(W)) {
+                const std::size_t cStart = cATail + (bOff - 1);
+                for (std::size_t r = 0; r < R; ++r) {
+                    const T* __restrict src = stripA + r * (2 * B) + 2 * bOff;
+                    Vec<T>& v = tile[permR[r]];
+                    for (int l = 0; l < W; ++l) {
+                        v.re[l] = src[2 * l];
+                        v.im[l] = src[2 * l + 1];
+                    }
+                }
+                fftVecInPlace<T, true>(tile, R, planR, twR);
+                applyTwiddleInPlace<T>(tile, R, C, cStart, stepBuf, anchorBuf);
+                storeTransposedTile<T>(tile, out, R, cStart);
+            }
+        }
+
+        // Process stripB: slots 0..B-1 are contiguous [C/2 .. C/2 + B - 1]
+        processContiguousStrip(stripB, cBTail);
+    }
+
+    // Step 2: identical L2-blocked column FFTs (out -> out)
+    constexpr std::size_t kStep2B = (sizeof(T) == 4) ? 32 : 16;
+    fourStep2L2Strip<T, true, kStep2B>(out, stripBuf, tile, R, C, planC, permC,
+                                       twC);
+}
+
 template <typename T>
 void rfftForward(const T* inputRealSequence,
                  std::complex<T>* complexInterleavedScratch,
@@ -1979,23 +2620,28 @@ void rfftForward(const T* inputRealSequence,
     T* outRaw = reinterpret_cast<T*>(outputHalfSpectrum);
     T* scratchRaw = reinterpret_cast<T*>(complexInterleavedScratch);
     const T* cfftTw = reinterpret_cast<const T*>(twiddleFactors);
-
-    // Zero-copy: read real input directly; reuse scratch as L2 strip buffer
-    // for large Four-Step transforms.
-    cfftCore<T, false>(inputRealSequence, outRaw, cfftTw, halfN, scratchRaw);
-
     const T* rfftTw = reinterpret_cast<const T*>(twiddleFactors + halfN);
+
+    if (halfN >= kL2BlockedMinN<T> && halfN <= kFourStepMaxN) {
+        constexpr std::size_t kFusedB = (sizeof(T) == 4) ? 16 : 8;
+        rfftForwardFourStepFusedImpl<T, kFusedB>(inputRealSequence, outRaw,
+                                                 scratchRaw, cfftTw, rfftTw,
+                                                 halfN);
+        return;
+    }
+
+    // Zero-copy: read real input directly
+    cfftCore<T, false>(inputRealSequence, outRaw, cfftTw, halfN, scratchRaw);
     rfftForwardUnscramble<T>(outRaw, rfftTw, rfftTw + quarterN, nfft);
 }
 
-template <typename T, bool ScaleByTwo = true>
+template <typename T>
 inline void rfftInversePack(const T* inRaw, T* scratchRaw,
                             const T* __restrict twRe, const T* __restrict twIm,
-                            std::size_t nfft) noexcept
+                            std::size_t nfft, T scale) noexcept
 {
     const std::size_t halfN = nfft / 2;
     const std::size_t quarterN = nfft / 4;
-    constexpr T scale = ScaleByTwo ? T(1) : T(0.5);
 
     const T dc = inRaw[0];
     const T nyq = inRaw[2 * halfN];
@@ -2114,13 +2760,8 @@ inline void rfftInversePack(const T* inRaw, T* scratchRaw,
 
     const T qR = inRaw[2 * quarterN];
     const T qI = inRaw[2 * quarterN + 1];
-    if constexpr (ScaleByTwo) {
-        scratchRaw[2 * quarterN] = T(2) * qR;
-        scratchRaw[2 * quarterN + 1] = -T(2) * qI;
-    } else {
-        scratchRaw[2 * quarterN] = qR;
-        scratchRaw[2 * quarterN + 1] = -qI;
-    }
+    scratchRaw[2 * quarterN] = (T(2) * scale) * qR;
+    scratchRaw[2 * quarterN + 1] = -(T(2) * scale) * qI;
 }
 
 template <typename T>
@@ -2128,7 +2769,7 @@ void rfftInverse(const std::complex<T>* inputHalfSpectrum,
                  std::complex<T>* complexInterleavedScratchInput,
                  std::complex<T>* complexInterleavedScratchOutput,
                  T* outputRealSequence, const std::complex<T>* twiddleFactors,
-                 const std::size_t nfft) noexcept
+                 const std::size_t nfft, bool normalize = false) noexcept
 {
     const std::size_t halfN = nfft / 2;
     const std::size_t quarterN = nfft / 4;
@@ -2137,12 +2778,20 @@ void rfftInverse(const std::complex<T>* inputHalfSpectrum,
     T* scratch1Raw = reinterpret_cast<T*>(complexInterleavedScratchOutput);
     const T* cfftTw = reinterpret_cast<const T*>(twiddleFactors);
     const T* rfftTw = reinterpret_cast<const T*>(twiddleFactors + halfN);
+    const T scale = normalize ? (T(1) / static_cast<T>(nfft)) : T(1);
 
-    rfftInversePack<T, true>(inRaw, scratch0Raw, rfftTw, rfftTw + quarterN,
-                             nfft);
+    if (halfN >= kL2BlockedMinN<T> && halfN <= kFourStepMaxN) {
+        constexpr std::size_t kFusedB = (sizeof(T) == 4) ? 16 : 8;
+        rfftInverseFourStepFusedImpl<T, kFusedB>(inRaw, outputRealSequence,
+                                                 scratch1Raw, cfftTw, rfftTw,
+                                                 halfN, scale);
+        return;
+    }
 
-    // Zero-copy: write inverse CFFT directly into real output buffer; reuse
-    // scratch1 as L2 strip buffer for large Four-Step transforms.
+    rfftInversePack<T>(inRaw, scratch0Raw, rfftTw, rfftTw + quarterN, nfft,
+                       scale);
+
+    // Zero-copy: write inverse CFFT directly into real output buffer
     cfftCore<T, true>(scratch0Raw, outputRealSequence, cfftTw, halfN,
                       scratch1Raw);
 }
@@ -2381,7 +3030,8 @@ performRfftBackward(const std::size_t nfft, std::complex<T>* twiddleFactors,
                     const std::size_t twiddleFactorSize,
                     const std::complex<T>* in, const std::size_t inSize, T* out,
                     const std::size_t outSize, std::complex<T>* scratch0,
-                    std::complex<T>* scratch1, std::size_t scratchSize)
+                    std::complex<T>* scratch1, std::size_t scratchSize,
+                    const bool normalize = false)
 {
     if (nfft != twiddleFactorSize) {
         return FFTSTATUS::INVALID_SIZE;
@@ -2419,7 +3069,8 @@ performRfftBackward(const std::size_t nfft, std::complex<T>* twiddleFactors,
         return FFTSTATUS::NULL_POINTER;
     }
 
-    internal::rfftInverse<T>(in, scratch0, scratch1, out, twiddleFactors, nfft);
+    internal::rfftInverse<T>(in, scratch0, scratch1, out, twiddleFactors, nfft,
+                             normalize);
 
     return FFTSTATUS::OK;
 }
@@ -2429,12 +3080,13 @@ FFTSTATUS performRfftBackwardWithInputAsScratch(
     const std::size_t nfft, std::complex<T>* twiddleFactors,
     const std::size_t twiddleFactorSize, std::complex<T>* in,
     const std::size_t inSize, T* out, const std::size_t outSize,
-    std::complex<T>* scratch, std::size_t scratchSize)
+    std::complex<T>* scratch, std::size_t scratchSize,
+    const bool normalize = false)
 {
     FFTSTATUS status;
-    status =
-        performRfftBackward<T>(nfft, twiddleFactors, twiddleFactorSize, in,
-                               inSize, out, outSize, in, scratch, scratchSize);
+    status = performRfftBackward<T>(nfft, twiddleFactors, twiddleFactorSize, in,
+                                    inSize, out, outSize, in, scratch,
+                                    scratchSize, normalize);
 
     return status;
 }

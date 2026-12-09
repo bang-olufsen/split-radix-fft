@@ -12,10 +12,12 @@ This fft is not particularly fast and just provide base-cases for size 1, 2, 4, 
 - populateCfftTwiddleFactorsBackward: Calculates the twiddle factors for the backward cfft transform.
 
 - performRfftForward: Perform the fft assuming real-valued input sequence. The output is the first half of the symmetric half-spectrum of size = nfft/2 + 1, where the value at DC and Nyquist have zero imaginary components.
-- performRfftBackward: Perform the inverse fft assuming a real-valued output sequence. Note that this function requires two scratch spaces.
-- performRfftBackwardWithInputAsScratch: Perform the inverse fft assuming a real-valued output sequence. This function uses the input as one of the two required scratch spaces, which means that the input half-spectrum will be overwritten!
+- performRfftBackward: Perform the inverse fft assuming a real-valued output sequence. Note that this function requires two scratch spaces. Pass `normalize = true` to fuse `1/nfft` normalization at zero extra cost.
+- performRfftBackwardWithInputAsScratch: Perform the inverse fft assuming a real-valued output sequence. This function uses the input as one of the two required scratch spaces, which means that the input half-spectrum may be overwritten! Pass `normalize = true` to fuse `1/nfft` normalization.
 - populateRfftTwiddleFactorsForward: Calculates the twiddle factors for the forward rfft transform.
 - populateRfftTwiddleFactorsBackward: Calculates the twiddle factors for the backward rfft transform.
+
+See [doc/benchmarks.md](doc/benchmarks.md) for ARM Cortex-A53 benchmarks.
 
 
 

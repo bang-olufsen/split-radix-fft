@@ -149,16 +149,31 @@ void checkRfftAgainstDft(std::size_t nfft, double relTol)
     }
     REQUIRE(std::sqrt(rtErrSq / inSq) < relTol);
 
-    // Input-as-scratch backward
+    // Normalized backward (dual scratch)
+    std::fill(out.begin(), out.end(), T(0));
+    REQUIRE(splitradixfft::performRfftBackward<T>(
+                nfft, twInv.data(), nfft, spec.data(), half, out.data(), nfft,
+                scratch0.data(), scratch1.data(), half, true) ==
+            splitradixfft::FFTSTATUS::OK);
+    REQUIRE(spec == specCopy);
+    rtErrSq = 0.0;
+    for (std::size_t i = 0; i < nfft; ++i) {
+        const double diff =
+            static_cast<double>(out[i]) - static_cast<double>(in[i]);
+        rtErrSq += diff * diff;
+    }
+    REQUIRE(std::sqrt(rtErrSq / inSq) < relTol);
+
+    // Input-as-scratch backward (normalized)
     std::fill(out.begin(), out.end(), T(0));
     REQUIRE(splitradixfft::performRfftBackwardWithInputAsScratch<T>(
                 nfft, twInv.data(), nfft, spec.data(), half, out.data(), nfft,
-                scratch0.data(), half) == splitradixfft::FFTSTATUS::OK);
+                scratch0.data(), half, true) == splitradixfft::FFTSTATUS::OK);
 
     rtErrSq = 0.0;
     for (std::size_t i = 0; i < nfft; ++i) {
-        const double diff = static_cast<double>(out[i]) * invN -
-                            static_cast<double>(in[i]);
+        const double diff =
+            static_cast<double>(out[i]) - static_cast<double>(in[i]);
         rtErrSq += diff * diff;
     }
     REQUIRE(std::sqrt(rtErrSq / inSq) < relTol);
@@ -345,7 +360,22 @@ void checkLargeRfft(std::size_t nfft, double relTol)
     }
     REQUIRE(std::sqrt(rtErrSq / timeEnergy) < relTol);
 
-    // Also test input-as-scratch variant
+    // Normalized backward (dual scratch, must not mutate spec)
+    const auto specCopy = spec;
+    REQUIRE(splitradixfft::performRfftBackward<T>(
+                nfft, twInv.data(), nfft, spec.data(), half, out.data(), nfft,
+                scratch0.data(), scratch1.data(), half, true) ==
+            splitradixfft::FFTSTATUS::OK);
+    REQUIRE(spec == specCopy);
+    rtErrSq = 0.0;
+    for (std::size_t n = 0; n < nfft; ++n) {
+        const double diff =
+            static_cast<double>(out[n]) - static_cast<double>(in[n]);
+        rtErrSq += diff * diff;
+    }
+    REQUIRE(std::sqrt(rtErrSq / timeEnergy) < relTol);
+
+    // Also test input-as-scratch variant (unnormalized + normalized)
     REQUIRE(splitradixfft::performRfftBackwardWithInputAsScratch<T>(
                 nfft, twInv.data(), nfft, spec.data(), half, out.data(), nfft,
                 scratch0.data(), half) == splitradixfft::FFTSTATUS::OK);
@@ -353,6 +383,18 @@ void checkLargeRfft(std::size_t nfft, double relTol)
     for (std::size_t n = 0; n < nfft; ++n) {
         const double diff =
             static_cast<double>(out[n]) * invN - static_cast<double>(in[n]);
+        rtErrSq += diff * diff;
+    }
+    REQUIRE(std::sqrt(rtErrSq / timeEnergy) < relTol);
+
+    spec = specCopy;
+    REQUIRE(splitradixfft::performRfftBackwardWithInputAsScratch<T>(
+                nfft, twInv.data(), nfft, spec.data(), half, out.data(), nfft,
+                scratch0.data(), half, true) == splitradixfft::FFTSTATUS::OK);
+    rtErrSq = 0.0;
+    for (std::size_t n = 0; n < nfft; ++n) {
+        const double diff =
+            static_cast<double>(out[n]) - static_cast<double>(in[n]);
         rtErrSq += diff * diff;
     }
     REQUIRE(std::sqrt(rtErrSq / timeEnergy) < relTol);
