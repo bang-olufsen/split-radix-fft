@@ -3,7 +3,11 @@ A small lib for computing the real or complex fft for 1D arrays of radix2 length
 
 This repo contains code for implementing the split radix conjugate pair fft algorithm. The code does not allocate memory, hence, the user is required to pass the required data-structures to the functions. The functions are stand-alone and can be used as is or wrapped in a class if that is desired.
 
-This fft is not particularly fast and just provide base-cases for size 1, 2, 4, and 8.
+Small and medium sizes use Stockham radix-8/4 (plus native real-valued kernels and AArch64 NEON for `float`); large sizes use a cache-blocked Four-Step algorithm.
+
+Size rules:
+- `nfft` must be a power of 2 (`nfft >= 1` for cfft, `nfft >= 2` for rfft). Other sizes return `FFTSTATUS::INVALID_SIZE`.
+- Fast paths cover CFFT `nfft <= 1048576` and RFFT `nfft <= 2097152`. Larger sizes work but fall back to a recursive split-radix that is about 7x slower per point.
 
 ## Options:
 - performCfftForward: Perform the fft assuming complex valued input sequence.
@@ -32,9 +36,9 @@ To build the code:
 ```bash
 ./build.sh
 ```
-To run the tests:
+To run the tests (native, then AArch64/NEON under qemu):
 ```bash
-./build.sh -t 
+./build.sh -t
 ```
 
 

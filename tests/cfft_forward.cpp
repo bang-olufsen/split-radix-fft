@@ -60,7 +60,7 @@ TEST_CASE("performCfftForwardFloat::Valid", "[forward]")
     ref[15] = std::complex<float>(-6.890578226657826, -0.3278280227882546);
 
     for (std::size_t i = 0; i < outSize; i++) {
-        REQUIRE(std::fabs(ref[i] - out[i]) < 1e-5f);
+        REQUIRE(std::abs(ref[i] - out[i]) < 1e-5f);
     }
 
 }
@@ -244,7 +244,7 @@ TEST_CASE("performCfftForwardDouble::Valid", "[forward]")
     ref[15] = std::complex<double>(-6.890578226657826, -0.3278280227882546);
 
     for (std::size_t i = 0; i < outSize; i++) {
-        REQUIRE(std::fabs(ref[i] - out[i]) < 1e-5f);
+        REQUIRE(std::abs(ref[i] - out[i]) < 1e-5f);
     }
 }
 

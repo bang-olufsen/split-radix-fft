@@ -30,6 +30,7 @@
 
 # Build directories
 .build/
+.build-aarch64/
 build/
 cmake-build-debug/
 cmake-build-release/

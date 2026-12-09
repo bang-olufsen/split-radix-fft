@@ -1,7 +1,7 @@
 /*
  * MIT License
  *
- * Copyright (c) 2023 [Your Name]
+ * Copyright (c) 2024 the split-radix-fft authors (see LICENSE)
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -2100,52 +2100,6 @@ inline void fourStep2L2Strip(T* __restrict out, T* __restrict stripBuf,
     }
 }
 
-// L2-blocked Four-Step FFT using a caller-provided scratch buffer (length >= n
-// complex<T>) as a <=256 KiB L2 strip buffer. Reading/writing 256-512 B bursts
-// (4-8 cache lines per 4 KiB DRAM row) cuts DRAM row misses & TLB misses up to 8x.
-template <typename T, bool F>
-void cfftFourStepL2Blocked(const T* __restrict in, T* __restrict out,
-                           T* __restrict stripBuf, const T* __restrict tw,
-                           std::size_t n) noexcept
-{
-    std::size_t R = 0;
-    std::size_t C = 0;
-    chooseFourStepFactors(n, R, C);
-
-    const RadixPlan planR = makeRadixPlan(R);
-    const RadixPlan planC = makeRadixPlan(C);
-
-    const std::size_t twRSize =
-        2 * (R - static_cast<std::size_t>(planR.radices[0]));
-    const std::size_t twCSize =
-        2 * (C - static_cast<std::size_t>(planC.radices[0]));
-    const T* __restrict twR = tw;
-    const T* __restrict twC = tw + twRSize;
-    const T* __restrict stepBuf = tw + twRSize + twCSize;
-    const T* __restrict anchorBuf =
-        stepBuf + (fourStepAnchorStep(R) - 1) * (2 * C);
-
-    const std::uint16_t* __restrict permR = getDigitRevPerm(R);
-    const std::uint16_t* __restrict permC = getDigitRevPerm(C);
-
-    alignas(64) Vec<T> tile[kFourStepMaxSubN];
-
-    // Use B = 32 (float) / B = 16 (double): 256 B/row (4 cache lines per 4 KiB
-    // DRAM page) keeping the strip buffer at 128 KiB (1/4 of A53's 512 KiB L2)
-    // for subN <= 512 so it stays 100% L2-resident without evicting itself.
-    if constexpr (sizeof(T) == 4) {
-        fourStep1L2Strip<T, F, 32>(in, out, stripBuf, tile, R, C, planR, permR,
-                                   twR, stepBuf, anchorBuf);
-        fourStep2L2Strip<T, F, 32>(out, stripBuf, tile, R, C, planC, permC,
-                                   twC);
-    } else {
-        fourStep1L2Strip<T, F, 16>(in, out, stripBuf, tile, R, C, planR, permR,
-                                   twR, stepBuf, anchorBuf);
-        fourStep2L2Strip<T, F, 16>(out, stripBuf, tile, R, C, planC, permC,
-                                   twC);
-    }
-}
-
 template <typename T, bool F>
 void cfftFourStep(const T* __restrict in, T* __restrict out,
                   const T* __restrict tw, std::size_t n) noexcept
@@ -2888,16 +2842,12 @@ void cfftCore(const T* __restrict in, T* __restrict out,
     }
 
     if (nfft <= kFourStepMaxN) {
-        // Use L2 strip blocking only once the array approaches/exceeds L2
-        // (>= 256 KiB); smaller Four-Step transforms stay faster directly in L1/L2.
-        if (scratch != nullptr && nfft >= kL2BlockedMinN<T>) {
-            cfftFourStepL2Blocked<T, F>(in, out, scratch, tw, nfft);
-        } else {
-            cfftFourStep<T, F>(in, out, tw, nfft);
-        }
+        cfftFourStep<T, F>(in, out, tw, nfft);
         return;
     }
 
+    // shortcut: N > kFourStepMaxN uses the old recursion, ~7x slower per point;
+    // add a 3-level Four-Step if such sizes are ever needed.
     transformRecursionFallback<T, F>(in, out, tw, 0, 1, nfft, nfft - 1);
 }
 
@@ -5166,7 +5116,7 @@ inline void rfftNativeInverse(const T* __restrict in, T* __restrict out,
 // inverse final stages (no separate unscramble/pack pass, zero spills).
 // =============================================================================
 
-SRFFT_NOINLINE void rfftNativeFwdStage0_R8Neon(const float* __restrict in,
+inline SRFFT_NOINLINE void rfftNativeFwdStage0_R8Neon(const float* __restrict in,
                                                float* __restrict dst,
                                                std::size_t nfft) noexcept
 {
@@ -5204,7 +5154,7 @@ SRFFT_NOINLINE void rfftNativeFwdStage0_R8Neon(const float* __restrict in,
     }
 }
 
-SRFFT_NOINLINE void rfftNativeFwdStage0_R16Neon(const float* __restrict in,
+inline SRFFT_NOINLINE void rfftNativeFwdStage0_R16Neon(const float* __restrict in,
                                                 float* __restrict dst,
                                                 std::size_t nfft) noexcept
 {
@@ -5288,7 +5238,7 @@ SRFFT_NOINLINE void rfftNativeFwdStage0_R16Neon(const float* __restrict in,
     }
 }
 
-SRFFT_NOINLINE void rfftNativeFwdStageM8Neon(const float* __restrict src,
+inline SRFFT_NOINLINE void rfftNativeFwdStageM8Neon(const float* __restrict src,
                                              float* __restrict dst,
                                              const float* __restrict tw,
                                              std::size_t nfft) noexcept
@@ -5427,7 +5377,7 @@ SRFFT_NOINLINE void rfftNativeFwdStageM8Neon(const float* __restrict src,
     }
 }
 
-SRFFT_NOINLINE void rfftNativeFwdStageM16Neon(const float* __restrict src,
+inline SRFFT_NOINLINE void rfftNativeFwdStageM16Neon(const float* __restrict src,
                                               float* __restrict dst,
                                               const float* __restrict tw,
                                               std::size_t nfft) noexcept
@@ -5660,7 +5610,7 @@ inline void rfftNativeFwdNeon(const float* __restrict in, float* __restrict out,
     rfftNativeFwdStageRadix4Neon<true>(curSrc, out, tw + (m - r0), nfft, m);
 }
 
-SRFFT_NOINLINE void rfftNativeInvStageM8Neon(const float* __restrict src,
+inline SRFFT_NOINLINE void rfftNativeInvStageM8Neon(const float* __restrict src,
                                              float* __restrict dst,
                                              const float* __restrict tw,
                                              std::size_t nfft) noexcept
@@ -5797,7 +5747,7 @@ SRFFT_NOINLINE void rfftNativeInvStageM8Neon(const float* __restrict src,
     }
 }
 
-SRFFT_NOINLINE void rfftNativeInvStageM16Neon(const float* __restrict src,
+inline SRFFT_NOINLINE void rfftNativeInvStageM16Neon(const float* __restrict src,
                                               float* __restrict dst,
                                               const float* __restrict tw,
                                               std::size_t nfft) noexcept
@@ -5980,7 +5930,7 @@ rfftNativeInvStageRadix4Neon(const float* __restrict src, float* __restrict dst,
     }
 }
 
-SRFFT_NOINLINE void rfftNativeInvFinalStage_R8Neon(const float* __restrict src,
+inline SRFFT_NOINLINE void rfftNativeInvFinalStage_R8Neon(const float* __restrict src,
                                                    float* __restrict out,
                                                    std::size_t nfft,
                                                    float scale) noexcept
@@ -6018,7 +5968,7 @@ SRFFT_NOINLINE void rfftNativeInvFinalStage_R8Neon(const float* __restrict src,
     }
 }
 
-SRFFT_NOINLINE void rfftNativeInvFinalStage_R16Neon(const float* __restrict src,
+inline SRFFT_NOINLINE void rfftNativeInvFinalStage_R16Neon(const float* __restrict src,
                                                     float* __restrict out,
                                                     std::size_t nfft,
                                                     float scale) noexcept
@@ -6200,13 +6150,13 @@ void rfftForward(const T* inputRealSequence,
 }
 
 template <typename T>
-SRFFT_NOINLINE void rfftInversePackOutOfPlace(const T* __restrict inRaw,
-                                              T* __restrict scratchRaw,
-                                              const T* __restrict twRe,
-                                              const T* __restrict twIm,
-                                              std::size_t nfft,
-                                              T scale) noexcept
+SRFFT_NOINLINE void rfftInversePack(const T* inRaw, T* scratchRaw,
+                                    const T* __restrict twRe,
+                                    const T* __restrict twIm, std::size_t nfft,
+                                    T scale) noexcept
 {
+    // inRaw may equal scratchRaw: each block reads its hi half before writing it,
+    // and lo/hi blocks never overlap.
     constexpr std::size_t B = (sizeof(T) == 4) ? 32 : 16;
     const std::size_t halfN = nfft / 2;
     const std::size_t quarterN = nfft / 4;
@@ -6224,15 +6174,15 @@ SRFFT_NOINLINE void rfftInversePackOutOfPlace(const T* __restrict inRaw,
 
     for (std::size_t idx = 1; idx < quarterN; idx += B) {
         const std::size_t cnt = (idx + B <= quarterN) ? B : (quarterN - idx);
-        const T* __restrict pHi = inRaw + 2 * (halfN - idx - cnt + 1);
+        const T* pHi = inRaw + 2 * (halfN - idx - cnt + 1);
         for (std::size_t k = 0; k < cnt; ++k) {
             const std::size_t r = cnt - 1 - k;
             br[r] = pHi[2 * k];
             bi[r] = pHi[2 * k + 1];
         }
 
-        const T* __restrict pLo = inRaw + 2 * idx;
-        T* __restrict dLo = scratchRaw + 2 * idx;
+        const T* pLo = inRaw + 2 * idx;
+        T* dLo = scratchRaw + 2 * idx;
         const T* __restrict wr = twRe + idx;
         const T* __restrict wi = twIm + idx;
         for (std::size_t k = 0; k < cnt; ++k) {
@@ -6252,7 +6202,7 @@ SRFFT_NOINLINE void rfftInversePackOutOfPlace(const T* __restrict inRaw,
             oHiI[k] = -(ei - ti);
         }
 
-        T* __restrict dHi = scratchRaw + 2 * (halfN - idx - cnt + 1);
+        T* dHi = scratchRaw + 2 * (halfN - idx - cnt + 1);
         for (std::size_t k = 0; k < cnt; ++k) {
             const std::size_t r = cnt - 1 - k;
             dHi[2 * k] = oHiR[r];
@@ -6264,83 +6214,6 @@ SRFFT_NOINLINE void rfftInversePackOutOfPlace(const T* __restrict inRaw,
     const T qI = inRaw[2 * quarterN + 1];
     scratchRaw[2 * quarterN] = (T(2) * scale) * qR;
     scratchRaw[2 * quarterN + 1] = -(T(2) * scale) * qI;
-}
-
-template <typename T>
-SRFFT_NOINLINE void rfftInversePackInPlace(T* __restrict buf,
-                                           const T* __restrict twRe,
-                                           const T* __restrict twIm,
-                                           std::size_t nfft, T scale) noexcept
-{
-    constexpr std::size_t B = (sizeof(T) == 4) ? 32 : 16;
-    const std::size_t halfN = nfft / 2;
-    const std::size_t quarterN = nfft / 4;
-
-    const T dc = buf[0];
-    const T nyq = buf[2 * halfN];
-    buf[0] = scale * (dc + nyq);
-    buf[1] = scale * (dc - nyq);
-
-    if (quarterN == 0) {
-        return;
-    }
-
-    alignas(64) T br[B], bi[B], oHiR[B], oHiI[B];
-
-    for (std::size_t idx = 1; idx < quarterN; idx += B) {
-        const std::size_t cnt = (idx + B <= quarterN) ? B : (quarterN - idx);
-        const T* __restrict pHi = buf + 2 * (halfN - idx - cnt + 1);
-        for (std::size_t k = 0; k < cnt; ++k) {
-            const std::size_t r = cnt - 1 - k;
-            br[r] = pHi[2 * k];
-            bi[r] = pHi[2 * k + 1];
-        }
-
-        T* __restrict pLo = buf + 2 * idx;
-        const T* __restrict wr = twRe + idx;
-        const T* __restrict wi = twIm + idx;
-        for (std::size_t k = 0; k < cnt; ++k) {
-            const T aR = pLo[2 * k];
-            const T aI = pLo[2 * k + 1];
-            const T bR = br[k];
-            const T bI = bi[k];
-            const T er = scale * (aR + bR);
-            const T ei = scale * (aI - bI);
-            const T orr = -scale * (aI + bI);
-            const T ori = scale * (aR - bR);
-            const T tr = orr * wr[k] - ori * wi[k];
-            const T ti = orr * wi[k] + ori * wr[k];
-            pLo[2 * k] = er + tr;
-            pLo[2 * k + 1] = ei + ti;
-            oHiR[k] = er - tr;
-            oHiI[k] = -(ei - ti);
-        }
-
-        T* __restrict dHi = buf + 2 * (halfN - idx - cnt + 1);
-        for (std::size_t k = 0; k < cnt; ++k) {
-            const std::size_t r = cnt - 1 - k;
-            dHi[2 * k] = oHiR[r];
-            dHi[2 * k + 1] = oHiI[r];
-        }
-    }
-
-    const T qR = buf[2 * quarterN];
-    const T qI = buf[2 * quarterN + 1];
-    buf[2 * quarterN] = (T(2) * scale) * qR;
-    buf[2 * quarterN + 1] = -(T(2) * scale) * qI;
-}
-
-template <typename T>
-inline void rfftInversePack(const T* inRaw, T* scratchRaw,
-                            const T* __restrict twRe, const T* __restrict twIm,
-                            std::size_t nfft, T scale) noexcept
-{
-    if (inRaw == scratchRaw) {
-        rfftInversePackInPlace<T>(scratchRaw, twRe, twIm, nfft, scale);
-    } else {
-        rfftInversePackOutOfPlace<T>(inRaw, scratchRaw, twRe, twIm, nfft,
-                                     scale);
-    }
 }
 
 template <typename T>
@@ -6421,6 +6294,10 @@ populateCfftTwiddleFactorsForward(const std::size_t nfft,
                                   std::complex<T>* twiddleFactors,
                                   const std::size_t twiddleFactorSize) noexcept
 {
+    if (!isRadix2(nfft)) {
+        return FFTSTATUS::INVALID_SIZE;
+    }
+
     if (nfft != twiddleFactorSize) {
         return FFTSTATUS::INVALID_SIZE;
     }
@@ -6440,6 +6317,10 @@ populateCfftTwiddleFactorsBackward(const std::size_t nfft,
                                    std::complex<T>* twiddleFactors,
                                    const std::size_t twiddleFactorSize) noexcept
 {
+    if (!isRadix2(nfft)) {
+        return FFTSTATUS::INVALID_SIZE;
+    }
+
     if (nfft != twiddleFactorSize) {
         return FFTSTATUS::INVALID_SIZE;
     }
@@ -6459,7 +6340,8 @@ populateRfftTwiddleFactorsForward(const std::size_t nfft,
                                   std::complex<T>* twiddleFactors,
                                   const std::size_t twiddleFactorSize) noexcept
 {
-    if (!isRadix2(nfft)) {
+    // RFFT size 1 has no half-length CFFT to run
+    if (nfft < 2 || !isRadix2(nfft)) {
         return FFTSTATUS::INVALID_SIZE;
     }
 
@@ -6482,7 +6364,8 @@ populateRfftTwiddleFactorsBackward(const std::size_t nfft,
                                    std::complex<T>* twiddleFactors,
                                    const std::size_t twiddleFactorSize) noexcept
 {
-    if (!isRadix2(nfft)) {
+    // RFFT size 1 has no half-length CFFT to run
+    if (nfft < 2 || !isRadix2(nfft)) {
         return FFTSTATUS::INVALID_SIZE;
     }
 
@@ -6506,6 +6389,10 @@ FFTSTATUS performCfftForward(const std::size_t nfft,
                              std::complex<T>* in, const std::size_t inSize,
                              std::complex<T>* out, const std::size_t outSize)
 {
+    if (!isRadix2(nfft)) {
+        return FFTSTATUS::INVALID_SIZE;
+    }
+
     if (nfft != twiddleFactorSize) {
         return FFTSTATUS::INVALID_SIZE;
     }
@@ -6542,6 +6429,10 @@ FFTSTATUS performCfftBackward(const std::size_t nfft,
                               std::complex<T>* in, const std::size_t inSize,
                               std::complex<T>* out, const std::size_t outSize)
 {
+    if (!isRadix2(nfft)) {
+        return FFTSTATUS::INVALID_SIZE;
+    }
+
     if (nfft != twiddleFactorSize) {
         return FFTSTATUS::INVALID_SIZE;
     }
@@ -6579,7 +6470,8 @@ FFTSTATUS performRfftForward(const std::size_t nfft,
                              const std::size_t outSize,
                              std::complex<T>* scratch, std::size_t scratchSize)
 {
-    if (!isRadix2(nfft)) {
+    // RFFT size 1 has no half-length CFFT to run
+    if (nfft < 2 || !isRadix2(nfft)) {
         return FFTSTATUS::INVALID_SIZE;
     }
 
@@ -6629,6 +6521,11 @@ performRfftBackward(const std::size_t nfft, std::complex<T>* twiddleFactors,
                     std::complex<T>* scratch1, std::size_t scratchSize,
                     const bool normalize = false)
 {
+    // RFFT size 1 has no half-length CFFT to run
+    if (nfft < 2 || !isRadix2(nfft)) {
+        return FFTSTATUS::INVALID_SIZE;
+    }
+
     if (nfft != twiddleFactorSize) {
         return FFTSTATUS::INVALID_SIZE;
     }

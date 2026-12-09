@@ -414,7 +414,8 @@ TEST_CASE("CFFT exact DFT verification across small/medium sizes", "[multisize]"
 TEST_CASE("RFFT exact DFT verification across small/medium sizes", "[multisize]")
 {
     for (std::size_t n :
-         {8ul, 16ul, 32ul, 64ul, 128ul, 256ul, 512ul, 1024ul, 2048ul}) {
+         {2ul, 4ul, 8ul, 16ul, 32ul, 64ul, 128ul, 256ul, 512ul, 1024ul,
+          2048ul}) {
         checkRfftAgainstDft<float>(n, 1e-5);
         checkRfftAgainstDft<double>(n, 1e-12);
     }
@@ -423,7 +424,7 @@ TEST_CASE("RFFT exact DFT verification across small/medium sizes", "[multisize]"
 TEST_CASE("CFFT large sizes analytical + roundtrip", "[multisize][large]")
 {
     for (std::size_t n : {2048ul, 4096ul, 8192ul, 16384ul, 32768ul, 65536ul,
-                          131072ul, 262144ul, 524288ul}) {
+                          131072ul, 262144ul, 524288ul, 2097152ul}) {
         checkLargeCfft<float>(n, 2e-5);
     }
     for (std::size_t n : {2048ul, 4096ul, 8192ul, 16384ul, 32768ul, 65536ul}) {

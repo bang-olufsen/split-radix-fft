@@ -35,6 +35,22 @@ run_tests() {
     shell ./.build/tests/tests
 }
 
+# Cross-build for Cortex-A53 and run under qemu so the NEON paths get tested
+run_tests_aarch64() {
+    echo "Running AArch64 (NEON) tests under qemu..."
+    shell cmake \
+            -B .build-aarch64 \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_CXX_FLAGS="-mcpu=cortex-a53" \
+            -DBUILD_TESTS_SPLIT_RADIX_FFT=ON
+    shell cmake --build .build-aarch64
+    shell qemu-aarch64 -L /usr/aarch64-linux-gnu ./.build-aarch64/tests/tests
+}
+
 # Function to build Docker image
 build_docker() {
     echo "Building Docker image..."
@@ -53,6 +69,7 @@ while getopts ":tds" opt; do
         t )
             build_normal
             run_tests
+            run_tests_aarch64
             ;;
         d )
             build_docker

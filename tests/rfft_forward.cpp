@@ -57,7 +57,7 @@ TEST_CASE("performRfftForwardFloat::Valid", "[forward]")
 
 
     for (std::size_t i = 0; i < outSize; i++) {
-        REQUIRE(std::fabs(ref[i] - out[i]) < 1e-5f);
+        REQUIRE(std::abs(ref[i] - out[i]) < 1e-5f);
     }
 }
 
@@ -261,7 +261,7 @@ TEST_CASE("performRfftForwardDouble::Valid", "[forward]")
     ref[8] = std::complex<double>(-1.4412059704510114, 0.0);
 
     for (std::size_t i = 0; i < outSize; i++) {
-        REQUIRE(std::fabs(ref[i] - out[i]) < 1e-5f);
+        REQUIRE(std::abs(ref[i] - out[i]) < 1e-5f);
     }
 }
 
