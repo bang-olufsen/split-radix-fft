@@ -13,9 +13,15 @@ Times are median µs over 5 steady-state batches (lower is better).
 ## Baseline vs Optimized (Portable C++20 + Optional AArch64 NEON Intrinsics)
 
 Baseline is commit `58a155d` (recursive split-radix `transformRecursion`).
-The current engine selects the best cache- and vectorization-friendly algorithm per transform size, with portable C++20 implementations for every path and guarded AArch64 NEON intrinsics (`#if defined(__aarch64__) && defined(__ARM_NEON)`, no inline assembly) for `float` kernels:
-- **Small `float` (`64 ≤ N ≤ 4,096` RFFT on AArch64 NEON; portable fallback uses Stockham radix-8/4 + unscramble/pack)**: Native real-valued Stockham radix-4/8/16 using NEON intrinsics (4×4 register-transpose Stage 0 / pre-scaled final inverse stage, hoisted `m = 8 / 16` twiddles, zero-tail overlapped radix-4 stages, zero unscramble/pack pass, zero bit-reversal).
-- **Small `double` (`16 ≤ N ≤ 2,048` RFFT)**: Portable native real-valued Stockham radix-4/8/16 (fused 16-pt/8-pt real Stage 0, interleaved half-complex layout, SoA stage twiddles, zero unscramble/pack pass, zero bit-reversal).
+The library is organized with portable C++20 and AArch64 NEON intrinsics cleanly separated:
+- `include/splitradixfft.hpp`: public API entry point (`#include "splitradixfft.hpp"`).
+- `include/detail/plan.hpp`: `RadixPlan`, `constexpr` digit-reversal tables, twiddle setup.
+- `include/detail/kernels_portable.hpp`: portable C++20 kernels and Four-Step orchestration.
+- `include/detail/kernels_neon.hpp`: all AArch64 NEON intrinsics (`#if defined(__aarch64__) && defined(__ARM_NEON)`, zero inline assembly).
+
+Per-size algorithm selection:
+- **Small `float` (`64 ≤ N ≤ 4,096` RFFT on AArch64 NEON; portable fallback uses Stockham radix-8/4 + unscramble/pack)**: Native real-valued Stockham radix-4/8/16 using `float32x4_t` NEON intrinsics (4×4 register-transpose Stage 0 / pre-scaled final inverse stage, hoisted `m = 8 / 16` twiddles, zero-tail overlapped radix-4 stages, zero unscramble/pack pass, zero bit-reversal).
+- **Small `double` (`16 ≤ N ≤ 2,048` RFFT)**: Native real-valued Stockham radix-4/8/16 (`float64x2_t` NEON intrinsics for `64 ≤ N ≤ 2,048` on AArch64, portable C++20 fallback otherwise — compiler-proof across GCC and Clang).
 - **L2-resident medium (`8,192–32,768` `float` RFFT; `4,096–16,384` `double` RFFT)**: Direct (zero-strip-copy) fused Four-Step with `constexpr` digit-reversal tables, factorized 2D inter-stage twiddles, NEON 4-wide SoA radix-4/8 butterflies + 4×4 transposed stores, and in-register NEON RFFT unscramble/pack.
 - **Large (`≥ 65,536` `float` RFFT; `≥ 32,768` `double` RFFT)**: L2-strip-blocked fused Four-Step with factorized 2D inter-stage & RFFT twiddles, NEON 4-wide SoA radix-4/8 butterflies + 4×4 transposed stores, NEON strip unscramble/pack, and zero-cost `normalize = true` (`1/N` scaling) on inverse RFFT.
 
@@ -124,4 +130,26 @@ Replacing the earlier 15-step sequential `float32` inter-stage twiddle recurrenc
 
 - **Large sizes (`N ≥ 32,768` `float` RFFT)**: NE10 uses breadth-first Stockham radix-4/8, sweeping the full buffer across DRAM 8–9 times on large transforms (stalling at ~0.27 IPC on Cortex-A53). Our Fused Four-Step + L2-strip algorithm reduces total DRAM traffic for a `524,288` `float` RFFT (including `1/N` normalization) to just **2 DRAM passes (8 MiB total)**, keeps all RFFT and sub-FFT twiddles inside L1D (~8 KiB), and runs zero-spill NEON radix-4/8 butterflies + 4×4 transposed stores — beating hand-written NE10-NEON by **1.20×–2.35×** on RFFT and **1.69×–2.95×** on CFFT.
 - **Small/medium `float` sizes (`1,024–16,384` RFFT)**: Guarded AArch64 NEON intrinsics close the gap with NE10's hand-written assembly — beating NE10-NEON at `1,024` (`1.05×` fwd / `0.97×` inv) and `16,384` (`1.04×` fwd), staying within ~7–10% at `2,048–8,192` fwd, and beating **NE10-C by 1.7×–2.5×** across every size.
-- **Small `double` sizes (`512–2,048` RFFT)**: Our portable native real-valued Stockham radix-4/8/16 engine eliminates both bit-reversal and the unscramble/pack pass, delivering **1.38×–1.83×** over baseline (`6.1 / 15.4 / 42.3 µs`) with `7.77e-16` roundtrip accuracy (NE10 does not support `double`).
+- **Small `double` sizes (`512–2,048` RFFT)**: Native real-valued Stockham radix-4/8/16 (`float64x2_t` NEON on AArch64) eliminates both bit-reversal and the unscramble/pack pass, delivering **1.25×–1.83×** over baseline with `6.7–8.9e-16` roundtrip accuracy (NE10 does not support `double`).
+
+---
+
+## Compiler Portability: GCC 11.5 vs Clang 23.1.5 (Cortex-A53)
+
+Measured back-to-back on the same Cortex-A53 target (`-mcpu=cortex-a53 -march=armv8-a+crc+crypto -O3 -std=gnu++20 -DNDEBUG`). Both compilers produce closely matched performance across every NEON-backed `float` and `double` size:
+
+| Transform | Size $N$ | GCC 11.5 Fwd / Inv (µs) | Clang 23.1.5 Fwd / Inv (µs) |
+|---|---:|---:|---:|
+| RFFT `float` | 1,024 | 7.94 / 8.73 | **7.90 / 7.56** |
+| RFFT `float` | 4,096 | 50.05 / 53.45 | **49.14 / 48.00** |
+| RFFT `float` | 16,384 | 309.2 / 306.9 | **293.4 / 297.7** |
+| RFFT `float` | 32,768 | 659.1 / 651.1 | **642.8 / 644.6** |
+| RFFT `float` | 65,536 | **2,001.9** / 1,991.1 | 2,243.7 / **1,987.2** |
+| RFFT `float` | 524,288 | **25,233 / 24,768** | 26,509 / **24,698** |
+| RFFT `float` | 1,048,576 | **55,635** / 53,918 | 57,401 / **52,978** |
+| RFFT `double` | 512 | 6.98 / 8.09 | **6.96 / 6.97** |
+| RFFT `double` | 1,024 | 15.51 / 17.93 | **14.32 / 14.22** |
+| RFFT `double` | 2,048 | 46.99 / 51.17 | **46.89 / 46.16** |
+| RFFT `double` | 16,384 | **650.0 / 637.2** | 686.2 / 674.6 |
+
+*(Prior to adding `float64x2_t` intrinsics for `double` `64–2,048`, Clang's portable `double` inverse was `10.11 / 26.94 / 64.85 µs` at `512 / 1,024 / 2,048` due to 14–38 register spills; `float64x2_t` cut Clang inverse times by 29–47%.)*
