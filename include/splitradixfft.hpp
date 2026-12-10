@@ -1920,10 +1920,14 @@ inline void storeTransposedTileCols(const Vec<T>* __restrict tile,
             float32x4_t i2 = vld1q_f32(tile[k1 + 2].im);
             float32x4_t i3 = vld1q_f32(tile[k1 + 3].im);
             neonTranspose4x4(i0, i1, i2, i3);
-            vst2q_f32(d0 + 2 * k1, float32x4x2_t{{r0, i0}});
-            vst2q_f32(d1 + 2 * k1, float32x4x2_t{{r1, i1}});
-            vst2q_f32(d2 + 2 * k1, float32x4x2_t{{r2, i2}});
-            vst2q_f32(d3 + 2 * k1, float32x4x2_t{{r3, i3}});
+            const float32x4x2_t p0{{r0, i0}};
+            const float32x4x2_t p1{{r1, i1}};
+            const float32x4x2_t p2{{r2, i2}};
+            const float32x4x2_t p3{{r3, i3}};
+            vst2q_f32(d0 + 2 * k1, p0);
+            vst2q_f32(d1 + 2 * k1, p1);
+            vst2q_f32(d2 + 2 * k1, p2);
+            vst2q_f32(d3 + 2 * k1, p3);
         }
         return;
     }
@@ -1966,10 +1970,14 @@ inline void storeTransposedTile(const Vec<T>* __restrict tile,
             float32x4_t i2 = vld1q_f32(tile[k1 + 2].im);
             float32x4_t i3 = vld1q_f32(tile[k1 + 3].im);
             neonTranspose4x4(i0, i1, i2, i3);
-            vst2q_f32(d0 + 2 * k1, float32x4x2_t{{r0, i0}});
-            vst2q_f32(d1 + 2 * k1, float32x4x2_t{{r1, i1}});
-            vst2q_f32(d2 + 2 * k1, float32x4x2_t{{r2, i2}});
-            vst2q_f32(d3 + 2 * k1, float32x4x2_t{{r3, i3}});
+            const float32x4x2_t p0{{r0, i0}};
+            const float32x4x2_t p1{{r1, i1}};
+            const float32x4x2_t p2{{r2, i2}};
+            const float32x4x2_t p3{{r3, i3}};
+            vst2q_f32(d0 + 2 * k1, p0);
+            vst2q_f32(d1 + 2 * k1, p1);
+            vst2q_f32(d2 + 2 * k1, p2);
+            vst2q_f32(d3 + 2 * k1, p3);
         }
         return;
     }
